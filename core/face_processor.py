@@ -1,13 +1,20 @@
-import os
+import functools
 import gc
+import hashlib
+import logging
+import os
+import shutil
 import urllib.request
+import uuid
+from itertools import product
+from math import ceil
+from pathlib import Path
+
 import cv2
 import numpy as np
-from pathlib import Path
-import uuid
 import onnxruntime as ort
-from math import ceil
-from itertools import product
+
+logger = logging.getLogger(__name__)
 
 # --- Module-level worker support for ProcessPoolExecutor ---
 # Each worker process keeps its own FaceProcessor instance in this global variable.
@@ -30,11 +37,12 @@ def _process_single_image(args):
     img_path_str, cache_dir_str = args
     try:
         results = _worker_processor.scan_image(img_path_str, cache_dir_str)
-        # Explicit GC after processing to free large RAW buffers in worker memory
-        gc.collect()
+        # Explicit GC after processing RAW images to free large buffers in worker memory
+        if Path(img_path_str).suffix.lower() == ".arw":
+            gc.collect()
         return results
     except Exception as e:
-        print(f"Worker error processing {img_path_str}: {e}")
+        logger.warning("Worker error processing %s: %s", img_path_str, e)
         return []
 
 class FaceProcessor:
@@ -53,14 +61,17 @@ class FaceProcessor:
     }
     
     # ArcFace standard 112x112 aligned template landmarks in BGR/RGB order
-    # (InsightFace standard eye-nose-mouth reference coordinates)
+    # (InsightFace standard eye-nose-mouth reference coordinates, centered at x=56)
     arcface_src_pts = np.array([
-        [30.2946, 51.6963],  # left eye
-        [65.5318, 51.5014],  # right eye
-        [48.0252, 71.7366],  # nose tip
-        [33.5493, 92.3655],  # left mouth corner
-        [62.7299, 92.2041]   # right mouth corner
+        [38.2946, 51.6963],  # left eye
+        [73.5318, 51.5014],  # right eye
+        [56.0252, 71.7366],  # nose tip
+        [41.5493, 92.3655],  # left mouth corner
+        [70.7299, 92.2041]   # right mouth corner
     ], dtype=np.float32)
+
+    # Optional known SHA-256 checksums keyed by filename for integrity checks when configured
+    MODEL_SHA256 = {}
     
     def __init__(self, models_dir=None, detection_model="retinaface", recognition_model="arcface_r50"):
         if models_dir is None:
@@ -106,31 +117,48 @@ class FaceProcessor:
         def download_with_progress(url, dest_path, model_name):
             if dest_path.exists():
                 # Check if it's not a tiny file (pointer)
-                if dest_path.stat().st_size > 1000000:
+                if dest_path.stat().st_size > 1_000_000:
                     return
                 dest_path.unlink()
-            
+
             if progress_callback:
                 progress_callback(f"Đang tải mô hình {model_name}...")
-            
-            print(f"Downloading {model_name} from {url} to {dest_path}...")
-            
+
+            logger.info("Downloading %s from %s to %s...", model_name, url, dest_path)
+
             # Download with standard browser User-Agent header to bypass HF blocks
             req = urllib.request.Request(
                 url,
                 headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.3'}
             )
+            tmp_path = dest_path.with_suffix(dest_path.suffix + ".tmp")
             try:
-                with urllib.request.urlopen(req) as response, open(dest_path, 'wb') as out_file:
-                    out_file.write(response.read())
-            except Exception as e:
-                if dest_path.exists():
-                    dest_path.unlink()
-                raise e
-            
-            # Verify file size
-            if dest_path.stat().st_size < 1000000:
-                raise Exception(f"Tải mô hình {model_name} thất bại hoặc tệp tin bị hỏng (kích thước quá nhỏ).")
+                with urllib.request.urlopen(req, timeout=60) as response, open(tmp_path, 'wb') as out_file:
+                    shutil.copyfileobj(response, out_file, length=1024 * 1024)
+
+                # Verify file size
+                if tmp_path.stat().st_size < 1_000_000:
+                    raise RuntimeError(
+                        f"Tải mô hình {model_name} thất bại hoặc tệp tin bị hỏng (kích thước quá nhỏ)."
+                    )
+
+                expected_sha = self.MODEL_SHA256.get(dest_path.name)
+                if expected_sha:
+                    hasher = hashlib.sha256()
+                    with open(tmp_path, "rb") as f:
+                        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                            hasher.update(chunk)
+                    actual_sha = hasher.hexdigest()
+                    if actual_sha.lower() != expected_sha.lower():
+                        raise RuntimeError(
+                            f"Mã kiểm tra SHA-256 của mô hình {model_name} không khớp."
+                        )
+
+                os.replace(tmp_path, dest_path)
+            except Exception:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+                raise
 
         download_with_progress(self.detector_url, self.detector_path, self.detector_name)
         download_with_progress(self.recognizer_url, self.recognizer_path, self.recognizer_name)
@@ -202,31 +230,37 @@ class FaceProcessor:
             self.rec_input_name = self.recognizer_session.get_inputs()[0].name
             self.rec_output_name = self.recognizer_session.get_outputs()[0].name
 
-    def _generate_priors(self, image_size):
-        """
-        Generates anchor boxes (priors) for the given image size (h, w)
-        matching the MobileNet0.25 feature strides and scales.
-        """
-        min_sizes = self.cfg_mnet['min_sizes']
-        steps = self.cfg_mnet['steps']
-        
+    @staticmethod
+    @functools.lru_cache(maxsize=32)
+    def _generate_priors_cached(height: int, width: int) -> np.ndarray:
+        """Cached MobileNet0.25 anchor box generation for a given (height, width)."""
+        min_sizes = FaceProcessor.cfg_mnet['min_sizes']
+        steps = FaceProcessor.cfg_mnet['steps']
+
         feature_maps = [
-            [ceil(image_size[0] / step), ceil(image_size[1] / step)]
+            [ceil(height / step), ceil(width / step)]
             for step in steps
         ]
-        
+
         anchors = []
         for k, f in enumerate(feature_maps):
             min_sizes_k = min_sizes[k]
             for i, j in product(range(f[0]), range(f[1])):
                 for min_size in min_sizes_k:
-                    s_kx = min_size / image_size[1]
-                    s_ky = min_size / image_size[0]
-                    cx = (j + 0.5) * steps[k] / image_size[1]
-                    cy = (i + 0.5) * steps[k] / image_size[0]
+                    s_kx = min_size / width
+                    s_ky = min_size / height
+                    cx = (j + 0.5) * steps[k] / width
+                    cy = (i + 0.5) * steps[k] / height
                     anchors.append([cx, cy, s_kx, s_ky])
-                    
+
         return np.array(anchors, dtype=np.float32)
+
+    def _generate_priors(self, image_size):
+        """
+        Generates anchor boxes (priors) for the given image size (h, w)
+        matching the MobileNet0.25 feature strides and scales.
+        """
+        return self._generate_priors_cached(int(image_size[0]), int(image_size[1]))
 
     def _decode_boxes(self, loc, priors):
         """
@@ -281,52 +315,66 @@ class FaceProcessor:
         enhanced_bgr = cv2.cvtColor(enhanced_lab, cv2.COLOR_LAB2BGR)
         return enhanced_bgr
 
-    def _detect_faces_at_scale(self, img, max_dim):
+    def _detect_faces_at_scale(self, img, max_dim, pre_scaled=False, orig_shape=None):
         """
         Detect faces in image at a specific max dimension scale using RetinaFace or YuNet.
+        When pre_scaled=True, `img` is already resized to fit `max_dim` and `orig_shape`
+        provides `(orig_h, orig_w)` for mapping coordinates back to original space.
         Returns a list of 15-element arrays compatible with OpenCV YN format.
         """
-        h, w = img.shape[:2]
-        scale = 1.0
-        if max(h, w) > max_dim:
-            scale = max_dim / max(h, w)
-            new_w = int(w * scale)
-            new_h = int(h * scale)
-            img_detect = cv2.resize(img, (new_w, new_h))
+        if pre_scaled and orig_shape is not None:
+            orig_h, orig_w = orig_shape[:2]
+            dh, dw = img.shape[:2]
+            scale_x = dw / orig_w
+            scale_y = dh / orig_h
+            img_detect = img
         else:
-            img_detect = img.copy()
-            
-        dh, dw = img_detect.shape[:2]
-        
+            h, w = img.shape[:2]
+            scale = 1.0
+            if max(h, w) > max_dim:
+                scale = max_dim / max(h, w)
+                new_w = int(w * scale)
+                new_h = int(h * scale)
+                img_detect = cv2.resize(img, (new_w, new_h))
+            else:
+                img_detect = img
+            dh, dw = img_detect.shape[:2]
+            scale_x = scale
+            scale_y = scale
+
         if self.detection_model == "yunet":
             self.detector.setInputSize((dw, dh))
             _, faces = self.detector.detect(img_detect)
-            
+
             result_faces = []
             if faces is not None:
                 for face in faces:
                     face_arr = face.copy()
-                    face_arr[0:4] = face_arr[0:4] / scale
-                    face_arr[4:14] = face_arr[4:14] / scale
+                    face_arr[0] = face_arr[0] / scale_x
+                    face_arr[1] = face_arr[1] / scale_y
+                    face_arr[2] = face_arr[2] / scale_x
+                    face_arr[3] = face_arr[3] / scale_y
+                    face_arr[4:14:2] = face_arr[4:14:2] / scale_x
+                    face_arr[5:14:2] = face_arr[5:14:2] / scale_y
                     result_faces.append(face_arr)
             return result_faces
-        
+
         # Preprocessing: BGR mean subtraction, channel transpose, batch expand for RetinaFace ONNX
         img_input = img_detect.astype(np.float32)
         img_input -= np.array([104.0, 117.0, 123.0], dtype=np.float32)
         img_input = img_input.transpose(2, 0, 1)  # (H, W, C) -> (C, H, W)
         img_input = np.expand_dims(img_input, axis=0)  # (1, C, H, W)
-        
+
         try:
             outputs = self.detector_session.run(
                 [self.det_loc_name, self.det_conf_name, self.det_landms_name],
                 {self.det_input_name: img_input}
             )
-            
+
             loc = None
             conf = None
             landms = None
-            
+
             for idx, out_name in enumerate([self.det_loc_name, self.det_conf_name, self.det_landms_name]):
                 out_val = outputs[idx]
                 if out_name == self.det_loc_name:
@@ -336,21 +384,21 @@ class FaceProcessor:
                 elif out_name == self.det_landms_name:
                     landms = out_val[0]
         except Exception as e:
-            print(f"RetinaFace inference error at scale {max_dim}: {e}")
+            logger.warning("RetinaFace inference error at scale %s: %s", max_dim, e)
             return []
-            
+
         priors = self._generate_priors((dh, dw))
-        
+
         boxes = self._decode_boxes(loc, priors)
         landmarks = self._decode_landmarks(landms, priors)
-        
+
         # Scale decoded coordinates from normalized (0..1) to actual pixel coordinates on img_detect
         scale_box = np.array([dw, dh, dw, dh], dtype=np.float32)
         boxes = boxes * scale_box
-        
+
         scale_landms = np.array([dw, dh, dw, dh, dw, dh, dw, dh, dw, dh], dtype=np.float32)
         landmarks = landmarks * scale_landms
-        
+
         if conf.shape[1] == 2:
             # Apply softmax to raw logits to convert them to actual probabilities
             exp_conf = np.exp(conf - np.max(conf, axis=1, keepdims=True))
@@ -359,22 +407,28 @@ class FaceProcessor:
         else:
             # Sigmoid fallback for single logit case
             scores = 1.0 / (1.0 + np.exp(-conf[:, 0]))
-            
+
         # Select candidates with score > 0.5 to forward to strict NMS checks
         idx_keep = np.where(scores > 0.5)[0]
-        
+
         boxes = boxes[idx_keep]
         scores = scores[idx_keep]
         landmarks = landmarks[idx_keep]
-        
+
+        inv_box = np.array([scale_x, scale_y, scale_x, scale_y], dtype=np.float32)
+        inv_lms = np.array(
+            [scale_x, scale_y, scale_x, scale_y, scale_x, scale_y, scale_x, scale_y, scale_x, scale_y],
+            dtype=np.float32,
+        )
+
         result_faces = []
         for i in range(len(boxes)):
-            box = boxes[i] / scale
+            box = boxes[i] / inv_box
             score = scores[i]
-            lms = landmarks[i] / scale
-            
+            lms = landmarks[i] / inv_lms
+
             x1, y1, x2, y2 = box
-            
+
             # Pack into standard 15-element array compatible with OpenCV YN
             face_arr = np.zeros(15, dtype=np.float32)
             face_arr[0] = x1
@@ -383,9 +437,9 @@ class FaceProcessor:
             face_arr[3] = y2 - y1
             face_arr[4:14] = lms
             face_arr[14] = score
-            
+
             result_faces.append(face_arr)
-            
+
         return result_faces
 
     def _nms_faces(self, all_faces, iou_threshold=0.4, iom_threshold=0.7):
@@ -534,31 +588,47 @@ class FaceProcessor:
                 img_data = np.fromfile(str(img_path), np.uint8)
                 img = cv2.imdecode(img_data, cv2.IMREAD_COLOR)
         except Exception as e:
-            print(f"Error reading image {img_path}: {e}")
+            logger.warning("Error reading image %s: %s", img_path, e)
             return []
-            
+
         if img is None:
-            print(f"Skipping {img_path}: Could not decode image.")
+            logger.warning("Skipping %s: Could not decode image.", img_path)
             return []
-            
+
         h, w, _ = img.shape
         if h == 0 or w == 0:
             return []
 
-        # Apply CLAHE preprocessing for better contrast in challenging lighting
-        img_enhanced = self._apply_clahe(img)
+        # Downscale first before applying CLAHE to avoid full-res LAB/CLAHE overhead on large/RAW photos
+        if max(h, w) > max_dim:
+            primary_scale = max_dim / max(h, w)
+            img_primary = cv2.resize(img, (int(w * primary_scale), int(h * primary_scale)))
+        else:
+            img_primary = img
+
+        img_primary_enhanced = self._apply_clahe(img_primary)
 
         # Multi-scale detection: detect at primary scale and a secondary lower scale
         all_faces = []
 
         # Primary detection at max_dim
-        faces_primary = self._detect_faces_at_scale(img_enhanced, max_dim)
+        faces_primary = self._detect_faces_at_scale(
+            img_primary_enhanced, max_dim, pre_scaled=True, orig_shape=(h, w)
+        )
         all_faces.extend(faces_primary)
 
         # Secondary detection at a lower resolution to catch different face sizes
         secondary_dim = int(max_dim * 0.6)
-        if max(h, w) > max_dim:
-            faces_secondary = self._detect_faces_at_scale(img_enhanced, secondary_dim)
+        if max(h, w) > max_dim and secondary_dim > 0:
+            sec_h, sec_w = img_primary_enhanced.shape[:2]
+            sec_scale = secondary_dim / max(sec_h, sec_w)
+            img_secondary = cv2.resize(
+                img_primary_enhanced,
+                (max(1, int(sec_w * sec_scale)), max(1, int(sec_h * sec_scale))),
+            )
+            faces_secondary = self._detect_faces_at_scale(
+                img_secondary, secondary_dim, pre_scaled=True, orig_shape=(h, w)
+            )
             all_faces.extend(faces_secondary)
 
         # Apply NMS to remove duplicate detections from multi-scale passes
@@ -608,16 +678,19 @@ class FaceProcessor:
                     feature_list = self.extract_embedding(aligned_face)
                     
                 except Exception as e:
-                    print(f"ArcFace processing error on face {idx} of {img_path.name}: {e}")
+                    logger.warning("ArcFace processing error on face %s of %s: %s", idx, img_path.name, e)
                     continue
-                
+
                 # Generate unique ID for this face crop
                 face_id = str(uuid.uuid4())
                 crop_filename = f"{face_id}.jpg"
                 crop_path = cache_dir / crop_filename
-                
+
                 # Save cropped face thumbnail (112x112 pixels, guaranteed by alignment warp)
-                _, crop_buf = cv2.imencode(".jpg", aligned_face)
+                ok, crop_buf = cv2.imencode(".jpg", aligned_face)
+                if not ok:
+                    logger.warning("Failed to encode face crop %s for %s", idx, img_path.name)
+                    continue
                 crop_buf.tofile(str(crop_path))
                 
                 results.append({

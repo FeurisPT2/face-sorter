@@ -97,7 +97,9 @@ source .venv/bin/activate
 ### 4. Cài đặt các thư viện phụ thuộc (Dependencies)
 ```bash
 pip install --upgrade pip
-pip install fastapi uvicorn opencv-python numpy scikit-learn pydantic
+pip install -r requirements.txt
+# Tuỳ chọn (để đọc ảnh RAW Sony .arw):
+pip install rawpy
 ```
 
 ### 5. Khởi chạy ứng dụng

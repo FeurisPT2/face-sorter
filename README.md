@@ -102,7 +102,9 @@ source .venv/bin/activate
 ### 4. Install Dependencies
 ```bash
 pip install --upgrade pip
-pip install fastapi uvicorn opencv-python numpy scikit-learn pydantic
+pip install -r requirements.txt
+# Optional for Sony .arw RAW files:
+pip install rawpy
 ```
 
 ### 5. Launch the Application

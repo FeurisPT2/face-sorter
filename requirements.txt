@@ -1,0 +1,9 @@
+fastapi>=0.110
+uvicorn[standard]>=0.27
+opencv-python>=4.9
+onnxruntime>=1.17
+numpy>=1.26
+scikit-learn>=1.4
+pydantic>=2.6
+# Optional: Sony .arw RAW support
+# rawpy>=0.19

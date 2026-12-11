@@ -1,6 +1,10 @@
+import logging
+
 import numpy as np
 from sklearn.cluster import DBSCAN
 from sklearn.neighbors import NearestNeighbors
+
+logger = logging.getLogger(__name__)
 
 # ArcFace (512-D, L2-normalized): cosine distance = 1 - dot(u, v)
 # Same person: often < 0.35–0.42; different people: typically > 0.50
@@ -42,8 +46,8 @@ class FaceClusterer:
         return max(SUSPICIOUS_SIM_FLOOR, median_sim - 0.14)
 
     @staticmethod
-    def _fit_dbscan(X, eps, min_samples=2):
-        db = DBSCAN(eps=eps, min_samples=min_samples, metric="cosine")
+    def _fit_dbscan(X, eps, min_samples=2, metric="cosine"):
+        db = DBSCAN(eps=eps, min_samples=min_samples, metric=metric)
         return db.fit_predict(X)
 
     @staticmethod
@@ -57,7 +61,8 @@ class FaceClusterer:
         x = np.linspace(0.0, 1.0, n)
         y = (sorted_d - sorted_d[0]) / (sorted_d[-1] - sorted_d[0] + 1e-9)
         line = x
-        dist_to_line = y - line
+        # Sorted k-NN curve is convex (lies below the diagonal y = x)
+        dist_to_line = line - y
         knee_idx = int(np.argmax(dist_to_line))
         return float(sorted_d[knee_idx])
 
@@ -158,8 +163,8 @@ class FaceClusterer:
 
         # Penalize over-fragmentation (too many small multi-face groups)
         expected_max_groups = max(2, n // 3)
-        fragment_ratio = min(1.0, total_multi_clusters / expected_max_groups)
-        f_fragment = max(0.0, fragment_ratio - 1.0)  # 0 if within budget
+        fragment_ratio = total_multi_clusters / expected_max_groups
+        f_fragment = min(1.0, max(0.0, fragment_ratio - 1.0))  # 0 if within budget
 
         # Allow some singleton/noise faces; penalize only excess noise
         noise_excess = max(0.0, noise_ratio - 0.20) / 0.80
@@ -208,8 +213,15 @@ class FaceClusterer:
             return [], {}
 
         X = FaceClusterer._prepare_embeddings(faces_metadata)
-        labels = FaceClusterer._fit_dbscan(X, eps, min_samples=min_samples)
+        labels = FaceClusterer._fit_dbscan(X, eps, min_samples=min_samples, metric=metric)
         cluster_means = FaceClusterer._cluster_means(X, labels)
+
+        # Precompute adaptive suspicious threshold once per cluster (avoids O(k^2) per-face np.where)
+        cluster_thresholds = {}
+        for label, mean_emb in cluster_means.items():
+            idxs = np.where(labels == label)[0]
+            cluster_sims = X[idxs] @ mean_emb
+            cluster_thresholds[label] = FaceClusterer._suspicious_threshold(cluster_sims)
 
         clustered_groups = {}
         updated_faces = []
@@ -226,10 +238,7 @@ class FaceClusterer:
                 mean_emb = cluster_means[label]
                 sim = float(np.dot(emb, mean_emb))
                 face_copy["similarity"] = sim
-
-                idxs = np.where(labels == label)[0]
-                cluster_sims = X[idxs] @ mean_emb
-                if sim < FaceClusterer._suspicious_threshold(cluster_sims):
+                if sim < cluster_thresholds[label]:
                     face_copy["is_suspicious"] = True
 
             if "embedding" in face_copy:
@@ -285,10 +294,14 @@ class FaceClusterer:
             labels = FaceClusterer._fit_dbscan(X, eps, min_samples=min_samples)
             score, debug = FaceClusterer._score_clustering(X, labels, min_samples=min_samples)
             if verbose:
-                print(
-                    f"[Auto-Tune:coarse] eps={eps:.3f} score={score:.4f} "
-                    f"coverage={debug.get('coverage')} purity={debug.get('purity')} "
-                    f"noise={debug.get('noise_ratio')} clusters={debug.get('clusters')}"
+                logger.info(
+                    "[Auto-Tune:coarse] eps=%.3f score=%.4f coverage=%s purity=%s noise=%s clusters=%s",
+                    eps,
+                    score,
+                    debug.get("coverage"),
+                    debug.get("purity"),
+                    debug.get("noise_ratio"),
+                    debug.get("clusters"),
                 )
             if score > best_score:
                 best_score = score
@@ -301,7 +314,7 @@ class FaceClusterer:
             labels = FaceClusterer._fit_dbscan(X, eps, min_samples=min_samples)
             score, debug = FaceClusterer._score_clustering(X, labels, min_samples=min_samples)
             if verbose:
-                print(f"[Auto-Tune:fine] eps={eps:.3f} score={score:.4f}")
+                logger.info("[Auto-Tune:fine] eps=%.3f score=%.4f", eps, score)
             if score > best_score:
                 best_score = score
                 best_eps = eps
@@ -310,8 +323,11 @@ class FaceClusterer:
         if eps_offset:
             best_eps = float(np.clip(best_eps + eps_offset, MIN_EPS, MAX_EPS))
         if verbose:
-            print(
-                f"[Auto-Tune] Done. eps={best_eps:.3f} score={best_score:.4f} "
-                f"offset={eps_offset:.3f} details={best_debug}"
+            logger.info(
+                "[Auto-Tune] Done. eps=%.3f score=%.4f offset=%.3f details=%s",
+                best_eps,
+                best_score,
+                eps_offset,
+                best_debug,
             )
         return float(best_eps)
