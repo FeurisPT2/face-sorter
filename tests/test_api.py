@@ -11,10 +11,12 @@ def _seed_scan_state(app_state: AppState, tmp_path):
     img_dir = tmp_path / "photos"
     img_dir.mkdir(parents=True, exist_ok=True)
     img_a = img_dir / "alice.jpg"
+    img_a2 = img_dir / "alice_2.jpg"
     img_b = img_dir / "bob.jpg"
+    img_b2 = img_dir / "bob_2.jpg"
     blank = np.full((64, 64, 3), 200, dtype=np.uint8)
-    cv2.imwrite(str(img_a), blank)
-    cv2.imwrite(str(img_b), blank)
+    for p in (img_a, img_a2, img_b, img_b2):
+        cv2.imwrite(str(p), blank)
 
     va = make_unit_vec(1)
     vb = make_unit_vec(2)
@@ -30,8 +32,8 @@ def _seed_scan_state(app_state: AppState, tmp_path):
         },
         {
             "id": "f_a2",
-            "original_image": str(img_a),
-            "original_image_name": "alice.jpg",
+            "original_image": str(img_a2),
+            "original_image_name": "alice_2.jpg",
             "crop_image": "/static/cache/f_a2.jpg",
             "bbox": [30, 10, 20, 20],
             "score": 0.97,
@@ -48,8 +50,8 @@ def _seed_scan_state(app_state: AppState, tmp_path):
         },
         {
             "id": "f_b2",
-            "original_image": str(img_b),
-            "original_image_name": "bob.jpg",
+            "original_image": str(img_b2),
+            "original_image_name": "bob_2.jpg",
             "crop_image": "/static/cache/f_b2.jpg",
             "bbox": [30, 10, 20, 20],
             "score": 0.95,
@@ -61,7 +63,7 @@ def _seed_scan_state(app_state: AppState, tmp_path):
         app_state.current_source_dir = img_dir.resolve()
         app_state.scan_results = faces
         app_state.face_index = {f["id"]: f for f in faces}
-        app_state.allowed_original_paths = {img_a.resolve(), img_b.resolve()}
+        app_state.allowed_original_paths = {p.resolve() for p in (img_a, img_a2, img_b, img_b2)}
         app_state.run_clustering(eps=0.35)
     return img_a, img_b
 
@@ -274,8 +276,8 @@ def test_cluster_and_autotune_support_target_people_and_singleton_bucket(isolate
         for idx, seed in enumerate((701, 702), start=1):
             extra = {
                 "id": f"f_noise_{idx}",
-                "original_image": app_state.scan_results[0]["original_image"],
-                "original_image_name": "alice.jpg",
+                "original_image": str(tmp_path / "photos" / f"noise_{idx}.jpg"),
+                "original_image_name": f"noise_{idx}.jpg",
                 "crop_image": f"/static/cache/f_noise_{idx}.jpg",
                 "bbox": [5, 5, 10, 10],
                 "score": 0.9,
@@ -330,8 +332,8 @@ def test_rerank_and_assign_unidentified_api(isolated_app):
         for fid, emb in [("f_a_angled", angled_a.tolist()), ("f_noise", make_unit_vec(951))]:
             extra = {
                 "id": fid,
-                "original_image": app_state.scan_results[0]["original_image"],
-                "original_image_name": "alice.jpg",
+                "original_image": str(tmp_path / "photos" / f"{fid}.jpg"),
+                "original_image_name": f"{fid}.jpg",
                 "crop_image": f"/static/cache/{fid}.jpg",
                 "bbox": [5, 5, 10, 10],
                 "score": 0.9,

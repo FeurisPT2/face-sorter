@@ -348,3 +348,30 @@ def test_ensemble_r100_r50_concatenates_weighted_normalized_embeddings(tmp_path)
         assert np.isclose(np.linalg.norm(arr), 1.0, atol=1e-5)
         assert np.isclose(arr[0], np.sqrt(0.60), atol=1e-4)
         assert np.isclose(arr[513], np.sqrt(0.40), atol=1e-4)
+
+
+def test_compute_face_quality_scores_frontal_sharp_above_profile_blurry():
+    # Sharp high-frequency checkerboard crop vs uniform low-contrast crop
+    y_idx, x_idx = np.indices((112, 112))
+    checker = (((x_idx // 4) + (y_idx // 4)) % 2 * 200 + 20).astype(np.uint8)
+    sharp_crop = np.stack([checker, checker, checker], axis=-1)
+    blurry_crop = np.full((112, 112, 3), 128, dtype=np.uint8)
+
+    # Frontal 140x140 face with symmetric eye-to-nose landmarks and horizontal eyes
+    frontal = np.zeros(15, dtype=np.float32)
+    frontal[0:4] = [100, 100, 140, 140]
+    frontal[4:10] = [140, 150, 200, 150, 170, 175]
+    frontal[14] = 0.98
+
+    # Small extreme profile 40x40 face with nose outside left-eye..right-eye span
+    profile = np.zeros(15, dtype=np.float32)
+    profile[0:4] = [10, 10, 40, 40]
+    profile[4:10] = [20, 22, 36, 28, 42, 30]
+    profile[14] = 0.60
+
+    q_good = FaceProcessor.compute_face_quality(frontal, sharp_crop)
+    q_bad = FaceProcessor.compute_face_quality(profile, blurry_crop)
+
+    assert q_good["pose_score"] > q_bad["pose_score"]
+    assert q_good["sharpness"] > q_bad["sharpness"]
+    assert 0.2 <= q_bad["quality"] < q_good["quality"] <= 1.0

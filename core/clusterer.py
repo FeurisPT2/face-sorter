@@ -84,16 +84,79 @@ class FaceClusterer:
         return X / norms
 
     @staticmethod
-    def _cluster_means(X, labels):
+    def _extract_photo_keys(faces_metadata) -> list[str | None] | None:
+        keys = [str(f.get("original_image") or "").strip() or None for f in faces_metadata]
+        return keys if any(k is not None for k in keys) else None
+
+    @staticmethod
+    def _has_duplicate_photos(photo_keys: list[str | None] | None) -> bool:
+        if not photo_keys:
+            return False
+        seen: set[str] = set()
+        for pk in photo_keys:
+            if pk is None:
+                continue
+            if pk in seen:
+                return True
+            seen.add(pk)
+        return False
+
+    @staticmethod
+    def _apply_same_photo_dist_mask(
+        dist_mat: np.ndarray,
+        photo_keys: list[str | None] | None,
+        penalty: float = 2.0,
+    ) -> None:
+        if not photo_keys:
+            return
+        groups: dict[str, list[int]] = {}
+        for idx, pk in enumerate(photo_keys):
+            if pk is not None:
+                groups.setdefault(pk, []).append(idx)
+        for idxs in groups.values():
+            if len(idxs) < 2:
+                continue
+            arr = np.asarray(idxs, dtype=np.intp)
+            dist_mat[np.ix_(arr, arr)] = penalty
+            dist_mat[arr, arr] = 0.0
+
+    @staticmethod
+    def _extract_quality_weights(faces_metadata) -> np.ndarray | None:
+        if not any(isinstance(f.get("quality"), (int, float)) for f in faces_metadata):
+            return None
+        return np.array(
+            [
+                float(np.clip(f["quality"], 0.20, 1.0))
+                if isinstance(f.get("quality"), (int, float))
+                else 1.0
+                for f in faces_metadata
+            ],
+            dtype=np.float32,
+        )
+
+    @staticmethod
+    def _weighted_sum_and_centroid(
+        X: np.ndarray,
+        idxs: np.ndarray | list[int],
+        weights: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if weights is None:
+            s = np.sum(X[idxs], axis=0, dtype=np.float64)
+        else:
+            w = weights[idxs].astype(np.float64)[:, None]
+            s = np.sum(X[idxs].astype(np.float64) * w, axis=0)
+        norm = float(np.linalg.norm(s))
+        centroid = s / norm if norm > 0.0 else s
+        return s, centroid
+
+    @staticmethod
+    def _cluster_means(X, labels, weights: np.ndarray | None = None):
         cluster_means = {}
         for label in set(labels):
             if label == -1:
                 continue
             idxs = np.where(labels == label)[0]
-            mean_emb = np.mean(X[idxs], axis=0)
-            norm = np.linalg.norm(mean_emb)
-            if norm > 0:
-                mean_emb = mean_emb / norm
+            _, mean_emb = FaceClusterer._weighted_sum_and_centroid(X, idxs, weights=weights)
             cluster_means[int(label)] = mean_emb
         return cluster_means
 
@@ -134,6 +197,68 @@ class FaceClusterer:
         return db.fit_predict(X)
 
     @staticmethod
+    def _propagate_cw_labels(
+        n: int,
+        get_edges,
+        max_iter: int,
+        min_samples: int,
+        photo_keys: list[str | None] | None = None,
+    ) -> np.ndarray:
+        labels = np.arange(n, dtype=int)
+        rng = np.random.default_rng(42)
+        enforce_cl = FaceClusterer._has_duplicate_photos(photo_keys)
+        label_photo_counts: dict[int, dict[str, int]] = {}
+        if enforce_cl and photo_keys is not None:
+            for i, pk in enumerate(photo_keys):
+                if pk is not None:
+                    label_photo_counts[i] = {pk: 1}
+
+        for _ in range(max_iter):
+            changed = False
+            order = rng.permutation(n)
+            for idx in order:
+                idx_int = int(idx)
+                nbrs, weights = get_edges(idx_int)
+                if nbrs.size == 0:
+                    continue
+                cur_lbl = int(labels[idx_int])
+                pk = photo_keys[idx_int] if enforce_cl and photo_keys is not None else None
+                weight_by_label: dict[int, float] = {}
+                for nb, w in zip(nbrs, weights):
+                    lbl = int(labels[nb])
+                    if (
+                        pk is not None
+                        and lbl != cur_lbl
+                        and label_photo_counts.get(lbl, {}).get(pk, 0) > 0
+                    ):
+                        continue
+                    weight_by_label[lbl] = weight_by_label.get(lbl, 0.0) + float(w)
+                if not weight_by_label:
+                    continue
+                best_lbl = min(
+                    weight_by_label.keys(),
+                    key=lambda k: (-weight_by_label[k], k),
+                )
+                if cur_lbl != best_lbl:
+                    labels[idx_int] = best_lbl
+                    changed = True
+                    if pk is not None:
+                        cur_map = label_photo_counts.get(cur_lbl)
+                        if cur_map and pk in cur_map:
+                            if cur_map[pk] <= 1:
+                                del cur_map[pk]
+                                if not cur_map:
+                                    label_photo_counts.pop(cur_lbl, None)
+                            else:
+                                cur_map[pk] -= 1
+                        dest_map = label_photo_counts.setdefault(best_lbl, {})
+                        dest_map[pk] = dest_map.get(pk, 0) + 1
+            if not changed:
+                break
+
+        return FaceClusterer._normalize_labels(labels, min_samples=min_samples)
+
+    @staticmethod
     def _fit_chinese_whispers(
         X,
         eps: float,
@@ -141,6 +266,9 @@ class FaceClusterer:
         max_iter: int = 25,
         top_k: int = 64,
         sparse_threshold: int = SPARSE_CW_THRESHOLD,
+        photo_keys: list[str | None] | None = None,
+        reciprocal_boost: bool = True,
+        asymmetric_damp: float = 0.35,
     ) -> np.ndarray:
         n = len(X)
         if n < 2:
@@ -148,41 +276,34 @@ class FaceClusterer:
 
         X32 = np.asarray(X, dtype=np.float32)
         sim_thresh = float(1.0 - float(eps))
-        labels = np.arange(n, dtype=int)
-        rng = np.random.default_rng(42)
+        enforce_cl = FaceClusterer._has_duplicate_photos(photo_keys)
 
         if n <= sparse_threshold:
             S = np.clip(X32 @ X32.T, -1.0, 1.0)
             np.fill_diagonal(S, -1.0)
             W = np.where(S >= sim_thresh, np.maximum(S, 0.0) ** 2, 0.0)
+            if enforce_cl and photo_keys is not None:
+                groups: dict[str, list[int]] = {}
+                for idx, pk in enumerate(photo_keys):
+                    if pk is not None:
+                        groups.setdefault(pk, []).append(idx)
+                for idxs in groups.values():
+                    if len(idxs) >= 2:
+                        arr = np.asarray(idxs, dtype=np.intp)
+                        W[np.ix_(arr, arr)] = 0.0
 
-            for _ in range(max_iter):
-                changed = False
-                order = rng.permutation(n)
-                for idx in order:
-                    row = W[idx]
-                    nbrs = np.where(row > 0)[0]
-                    if nbrs.size == 0:
-                        continue
-                    weight_by_label = {}
-                    for nb in nbrs:
-                        lbl = int(labels[nb])
-                        weight_by_label[lbl] = weight_by_label.get(lbl, 0.0) + float(row[nb])
-                    best_lbl = min(
-                        weight_by_label.keys(),
-                        key=lambda k: (-weight_by_label[k], k),
-                    )
-                    if labels[idx] != best_lbl:
-                        labels[idx] = best_lbl
-                        changed = True
-                if not changed:
-                    break
+            def _dense_edges(i: int):
+                row = W[i]
+                nbrs = np.where(row > 0)[0]
+                return nbrs, row[nbrs]
 
-            return FaceClusterer._normalize_labels(labels, min_samples=min_samples)
+            return FaceClusterer._propagate_cw_labels(
+                n, _dense_edges, max_iter=max_iter, min_samples=min_samples, photo_keys=photo_keys
+            )
 
         # Memory-bounded sparse k-NN graph construction in chunks
-        adj_indices = [None] * n
-        adj_weights = [None] * n
+        adj_indices: list[np.ndarray] = [np.empty(0, dtype=np.int32)] * n
+        adj_weights: list[np.ndarray] = [np.empty(0, dtype=np.float32)] * n
         chunk_size = 1024
         for start in range(0, n, chunk_size):
             end = min(n, start + chunk_size)
@@ -192,6 +313,9 @@ class FaceClusterer:
                 row = sims[local_i]
                 row[global_i] = -1.0
                 nbrs = np.where(row >= sim_thresh)[0]
+                if enforce_cl and photo_keys is not None and photo_keys[global_i] is not None and nbrs.size > 0:
+                    pk_i = photo_keys[global_i]
+                    nbrs = np.array([nb for nb in nbrs if photo_keys[int(nb)] != pk_i], dtype=nbrs.dtype)
                 if nbrs.size == 0:
                     adj_indices[global_i] = np.empty(0, dtype=np.int32)
                     adj_weights[global_i] = np.empty(0, dtype=np.float32)
@@ -203,29 +327,35 @@ class FaceClusterer:
                 adj_indices[global_i] = nbrs.astype(np.int32)
                 adj_weights[global_i] = weights
 
-        for _ in range(max_iter):
-            changed = False
-            order = rng.permutation(n)
-            for idx in order:
-                nbrs = adj_indices[idx]
-                if nbrs.size == 0:
+        if reciprocal_boost:
+            nbr_sets = [set(arr.tolist()) for arr in adj_indices]
+            damp_f32 = np.float32(asymmetric_damp)
+            for i in range(n):
+                nbrs_i = adj_indices[i]
+                if nbrs_i.size == 0:
                     continue
-                weights = adj_weights[idx]
-                weight_by_label = {}
-                for nb, w in zip(nbrs, weights):
-                    lbl = int(labels[nb])
-                    weight_by_label[lbl] = weight_by_label.get(lbl, 0.0) + float(w)
-                best_lbl = min(
-                    weight_by_label.keys(),
-                    key=lambda k: (-weight_by_label[k], k),
-                )
-                if labels[idx] != best_lbl:
-                    labels[idx] = best_lbl
-                    changed = True
-            if not changed:
-                break
+                set_i = nbr_sets[i]
+                w_i = adj_weights[i]
+                len_i = len(set_i)
+                for p, nb in enumerate(nbrs_i):
+                    nb_int = int(nb)
+                    set_nb = nbr_sets[nb_int]
+                    if i in set_nb:
+                        shared = len(set_i.intersection(set_nb))
+                        union = len_i + len(set_nb) - shared
+                        jacc = shared / max(union, 1)
+                        w_i[p] *= np.float32(1.25 + 0.75 * jacc)
+                    else:
+                        w_i[p] *= damp_f32
+            del nbr_sets
 
-        return FaceClusterer._normalize_labels(labels, min_samples=min_samples)
+        return FaceClusterer._propagate_cw_labels(
+            n,
+            lambda i: (adj_indices[i], adj_weights[i]),
+            max_iter=max_iter,
+            min_samples=min_samples,
+            photo_keys=photo_keys,
+        )
 
     @staticmethod
     def _compute_rerank_distance(
@@ -233,6 +363,7 @@ class FaceClusterer:
         k1: int = 20,
         k2: int = 6,
         lambda_value: float = 0.55,
+        photo_keys: list[str | None] | None = None,
     ) -> np.ndarray:
         """
         Compute k-reciprocal re-ranked pairwise distance matrix (Zhong et al.)
@@ -242,6 +373,9 @@ class FaceClusterer:
         X32 = np.asarray(X, dtype=np.float32)
         orig_dist = np.clip(1.0 - (X32 @ X32.T), 0.0, 2.0).astype(np.float32)
         np.fill_diagonal(orig_dist, 0.0)
+        has_cl = FaceClusterer._has_duplicate_photos(photo_keys)
+        if has_cl:
+            FaceClusterer._apply_same_photo_dist_mask(orig_dist, photo_keys, penalty=2.0)
         if n < 6:
             return orig_dist
 
@@ -255,15 +389,22 @@ class FaceClusterer:
 
         V = np.zeros((n, n), dtype=np.float32)
         for i in range(n):
-            forward_i = top_k1_sets[i]
-            k_reciprocal_i = [c for c in initial_rank[i, : k1_eff + 1].tolist() if i in top_k1_sets[c]]
+            pk_i = photo_keys[i] if has_cl and photo_keys is not None else None
+            k_reciprocal_i = [
+                c
+                for c in initial_rank[i, : k1_eff + 1].tolist()
+                if i in top_k1_sets[c] and (pk_i is None or c == i or photo_keys[c] != pk_i)
+            ]
             k_rec_set = set(k_reciprocal_i)
             expansion = set(k_rec_set)
 
             for cand in k_reciprocal_i:
                 cand_rec = [c for c in top_half_sets[cand] if cand in top_half_sets[c]]
                 if cand_rec and len(k_rec_set.intersection(cand_rec)) > (2.0 / 3.0) * len(cand_rec):
-                    expansion.update(cand_rec)
+                    if pk_i is not None and photo_keys is not None:
+                        expansion.update(c for c in cand_rec if c == i or photo_keys[c] != pk_i)
+                    else:
+                        expansion.update(cand_rec)
 
             exp_idx = np.fromiter(expansion, dtype=np.int32)
             weights = np.exp(-orig_dist[i, exp_idx]).astype(np.float32)
@@ -294,6 +435,8 @@ class FaceClusterer:
         final_dist = (1.0 - float(lambda_value)) * jaccard_dist + float(lambda_value) * orig_dist
         final_dist = np.clip(final_dist, 0.0, 2.0).astype(np.float32)
         np.fill_diagonal(final_dist, 0.0)
+        if has_cl:
+            FaceClusterer._apply_same_photo_dist_mask(final_dist, photo_keys, penalty=2.0)
         return final_dist
 
     @staticmethod
@@ -304,6 +447,7 @@ class FaceClusterer:
         metric: str = "cosine",
         method: str = DEFAULT_METHOD,
         precomputed_dist: np.ndarray | None = None,
+        photo_keys: list[str | None] | None = None,
     ) -> np.ndarray:
         n = len(X)
         if n == 0:
@@ -313,7 +457,9 @@ class FaceClusterer:
             return FaceClusterer._fit_dbscan(X, eps, min_samples=min_samples, metric=metric)
 
         if method == "chinese_whispers":
-            return FaceClusterer._fit_chinese_whispers(X, eps, min_samples=min_samples)
+            return FaceClusterer._fit_chinese_whispers(
+                X, eps, min_samples=min_samples, photo_keys=photo_keys
+            )
 
         if n < 2:
             return np.full(n, -1, dtype=int)
@@ -325,14 +471,39 @@ class FaceClusterer:
                 LARGE_N_AGGLOMERATIVE_LIMIT,
                 method,
             )
-            return FaceClusterer._fit_chinese_whispers(X, eps, min_samples=min_samples)
+            return FaceClusterer._fit_chinese_whispers(
+                X,
+                eps,
+                min_samples=min_samples,
+                photo_keys=photo_keys,
+                asymmetric_damp=0.25 if method == "rerank" else 0.35,
+            )
+
+        has_cl = FaceClusterer._has_duplicate_photos(photo_keys)
 
         if method == "rerank" and n >= 6:
             dist_mat = (
-                precomputed_dist
+                precomputed_dist.copy()
                 if precomputed_dist is not None
-                else FaceClusterer._compute_rerank_distance(X)
+                else FaceClusterer._compute_rerank_distance(X, photo_keys=photo_keys)
             )
+            if has_cl:
+                dist_mat = dist_mat.astype(np.float64, copy=False)
+                FaceClusterer._apply_same_photo_dist_mask(dist_mat, photo_keys, penalty=1e8)
+            agg = AgglomerativeClustering(
+                n_clusters=None,
+                metric="precomputed",
+                linkage="average",
+                distance_threshold=float(eps),
+            )
+            raw_labels = agg.fit_predict(dist_mat)
+            return FaceClusterer._normalize_labels(raw_labels, min_samples=min_samples)
+
+        if has_cl and metric == "cosine":
+            X64 = np.asarray(X, dtype=np.float64)
+            dist_mat = np.clip(1.0 - (X64 @ X64.T), 0.0, 2.0)
+            np.fill_diagonal(dist_mat, 0.0)
+            FaceClusterer._apply_same_photo_dist_mask(dist_mat, photo_keys, penalty=1e8)
             agg = AgglomerativeClustering(
                 n_clusters=None,
                 metric="precomputed",
@@ -359,12 +530,12 @@ class FaceClusterer:
         merge_dist_threshold: float,
         target_people: int | None = None,
         target_max_dist: float | None = None,
+        photo_keys: list[str | None] | None = None,
+        weights: np.ndarray | None = None,
     ) -> np.ndarray:
         """
-        Merge split sub-clusters using L2-normalized centroid cosine distance,
-        counteracting unit-sphere shrinkage in average-linkage clustering.
-        When target_people is set, continue merging closest cluster pairs above
-        target_people up to target_max_dist so distinct people are never forced together.
+        Merge split sub-clusters using quality-weighted L2-normalized centroid cosine
+        distance while respecting same-photo cannot-link constraints.
         """
         valid_cids = sorted({int(lbl) for lbl in labels if int(lbl) != -1})
         k = len(valid_cids)
@@ -374,14 +545,21 @@ class FaceClusterer:
         cid_to_members: list[list[int]] = [
             np.where(labels == cid)[0].tolist() for cid in valid_cids
         ]
+        cluster_photos: list[set[str]] | None = (
+            [
+                {photo_keys[idx] for idx in idxs if photo_keys[idx] is not None}
+                for idxs in cid_to_members
+            ]
+            if photo_keys is not None
+            else None
+        )
         dim = X.shape[1]
         sums = np.zeros((k, dim), dtype=np.float64)
         centroids = np.zeros((k, dim), dtype=np.float64)
         for i, idxs in enumerate(cid_to_members):
-            s = np.sum(X[idxs], axis=0, dtype=np.float64)
-            sums[i] = s
-            norm = float(np.linalg.norm(s))
-            centroids[i] = s / norm if norm > 0 else s
+            sums[i], centroids[i] = FaceClusterer._weighted_sum_and_centroid(
+                X, idxs, weights=weights
+            )
 
         S = np.clip(centroids @ centroids.T, -1.0, 1.0)
         np.fill_diagonal(S, -2.0)
@@ -410,11 +588,24 @@ class FaceClusterer:
             if not (allow_standard or allow_target):
                 break
 
+            if (
+                cluster_photos is not None
+                and cluster_photos[a]
+                and cluster_photos[b]
+                and not cluster_photos[a].isdisjoint(cluster_photos[b])
+            ):
+                S[a, b] = -2.0
+                S[b, a] = -2.0
+                continue
+
             if len(cid_to_members[a]) < len(cid_to_members[b]):
                 a, b = b, a
 
             cid_to_members[a].extend(cid_to_members[b])
             cid_to_members[b] = []
+            if cluster_photos is not None:
+                cluster_photos[a].update(cluster_photos[b])
+                cluster_photos[b].clear()
             sums[a] = sums[a] + sums[b]
             norm = float(np.linalg.norm(sums[a]))
             centroids[a] = sums[a] / norm if norm > 0 else sums[a]
@@ -443,10 +634,13 @@ class FaceClusterer:
         labels: np.ndarray,
         max_dist: float,
         min_margin: float = 0.05,
+        photo_keys: list[str | None] | None = None,
+        weights: np.ndarray | None = None,
     ) -> np.ndarray:
         """
-        Rescue singleton/noise faces (-1) that are within max_dist of a normalized
-        cluster centroid and unambiguously closer than the runner-up cluster.
+        Rescue singleton/noise faces (-1) that are within max_dist of a quality-weighted
+        normalized cluster centroid, unambiguously closer than the runner-up cluster, and
+        do not violate same-photo cannot-link constraints.
         """
         noise_idxs = np.where(labels == -1)[0]
         cids = sorted({int(lbl) for lbl in labels if int(lbl) != -1})
@@ -454,27 +648,43 @@ class FaceClusterer:
             return labels
 
         centroids = np.zeros((len(cids), X.shape[1]), dtype=np.float64)
+        cluster_photos: list[set[str]] | None = [] if photo_keys is not None else None
         for i, cid in enumerate(cids):
             idxs = np.where(labels == cid)[0]
-            mean_vec = np.mean(X[idxs], axis=0, dtype=np.float64)
-            norm = float(np.linalg.norm(mean_vec))
-            centroids[i] = mean_vec / norm if norm > 0 else mean_vec
+            _, centroids[i] = FaceClusterer._weighted_sum_and_centroid(
+                X, idxs, weights=weights
+            )
+            if cluster_photos is not None and photo_keys is not None:
+                cluster_photos.append({photo_keys[idx] for idx in idxs if photo_keys[idx] is not None})
 
         sims = np.clip(X[noise_idxs].astype(np.float64) @ centroids.T, -1.0, 1.0)
+        order = np.argsort(-np.max(sims, axis=1))
         out = labels.copy()
         num_clusters = len(cids)
-        for row_idx, sample_idx in enumerate(noise_idxs):
-            row = sims[row_idx]
+        for row_idx in order:
+            row_i = int(row_idx)
+            sample_idx = int(noise_idxs[row_i])
+            row = sims[row_i].copy()
+            pk = photo_keys[sample_idx] if photo_keys is not None else None
+            if pk is not None and cluster_photos is not None:
+                for ci in range(num_clusters):
+                    if pk in cluster_photos[ci]:
+                        row[ci] = -2.0
+
             k1 = int(np.argmax(row))
             s1 = float(row[k1])
-            if num_clusters == 1:
+            if s1 <= -1.5:
+                continue
+            valid_count = int(np.sum(row > -1.5))
+            if valid_count <= 1:
                 s2 = -1.0
             else:
-                # Find runner-up similarity without mutating row
                 part = np.partition(row, -2)
                 s2 = float(part[-2])
             if (1.0 - s1) <= float(max_dist) and (s1 - s2) >= float(min_margin):
                 out[sample_idx] = cids[k1]
+                if pk is not None and cluster_photos is not None:
+                    cluster_photos[k1].add(pk)
         return out
 
     @staticmethod
@@ -485,6 +695,8 @@ class FaceClusterer:
         min_samples: int = 2,
         target_people: int | None = None,
         target_max_dist: float | None = None,
+        photo_keys: list[str | None] | None = None,
+        weights: np.ndarray | None = None,
     ) -> np.ndarray:
         merged = FaceClusterer._merge_similar_clusters(
             X,
@@ -492,12 +704,16 @@ class FaceClusterer:
             merge_dist_threshold=float(eps),
             target_people=target_people,
             target_max_dist=target_max_dist,
+            photo_keys=photo_keys,
+            weights=weights,
         )
         rescued = FaceClusterer._assign_borderline_noise(
             X,
             merged,
             max_dist=float(eps),
             min_margin=0.05,
+            photo_keys=photo_keys,
+            weights=weights,
         )
         return FaceClusterer._normalize_labels(rescued, min_samples=min_samples)
 
@@ -511,6 +727,8 @@ class FaceClusterer:
         target_people: int | None = None,
         target_max_dist: float | None = None,
         precomputed_dist: np.ndarray | None = None,
+        photo_keys: list[str | None] | None = None,
+        weights: np.ndarray | None = None,
     ) -> np.ndarray:
         raw_labels = FaceClusterer._fit_clusters(
             X,
@@ -519,6 +737,7 @@ class FaceClusterer:
             metric=metric,
             method=method,
             precomputed_dist=precomputed_dist,
+            photo_keys=photo_keys,
         )
         return FaceClusterer._postprocess_labels(
             X,
@@ -527,6 +746,8 @@ class FaceClusterer:
             min_samples=min_samples,
             target_people=target_people,
             target_max_dist=target_max_dist,
+            photo_keys=photo_keys,
+            weights=weights,
         )
 
     @staticmethod
@@ -720,6 +941,8 @@ class FaceClusterer:
         suspicious_floor = profile["suspicious_floor"]
 
         X = FaceClusterer._prepare_embeddings(faces_metadata)
+        photo_keys = FaceClusterer._extract_photo_keys(faces_metadata)
+        weights = FaceClusterer._extract_quality_weights(faces_metadata)
         labels = FaceClusterer._fit_and_consolidate(
             X,
             resolved_eps,
@@ -728,8 +951,10 @@ class FaceClusterer:
             method=method,
             target_people=target_people,
             target_max_dist=profile["target_merge_max_eps"],
+            photo_keys=photo_keys,
+            weights=weights,
         )
-        cluster_means = FaceClusterer._cluster_means(X, labels)
+        cluster_means = FaceClusterer._cluster_means(X, labels, weights=weights)
 
         # Precompute adaptive suspicious threshold once per cluster
         cluster_thresholds = {}
@@ -785,6 +1010,17 @@ class FaceClusterer:
                 }
             clustered_groups[cluster_id]["faces"].append(face_copy)
 
+        # Place best-quality frontal representative face first in each non-unidentified group
+        for grp in clustered_groups.values():
+            cid = grp["cluster_id"]
+            if cid != "person_unidentified" and len(grp["faces"]) > 1:
+                grp["faces"].sort(
+                    key=lambda f: (
+                        bool(f.get("is_suspicious", False)),
+                        -(0.55 * float(f.get("quality", 0.5)) + 0.45 * float(f.get("similarity", 0.0))),
+                    )
+                )
+
         sorted_groups = sorted(
             clustered_groups.values(),
             key=lambda g: (g["cluster_id"] == "person_unidentified", -len(g["faces"])),
@@ -817,12 +1053,18 @@ class FaceClusterer:
             return default_eps
 
         X = FaceClusterer._prepare_embeddings(faces_metadata)
+        photo_keys = FaceClusterer._extract_photo_keys(faces_metadata)
+        weights = FaceClusterer._extract_quality_weights(faces_metadata)
         if len(X) > AUTO_TUNE_MAX_SAMPLE:
             rng = np.random.default_rng(42)
             sample_idx = np.sort(rng.choice(len(X), size=AUTO_TUNE_MAX_SAMPLE, replace=False))
             X_tune = X[sample_idx]
+            photo_keys_tune = [photo_keys[int(i)] for i in sample_idx] if photo_keys is not None else None
+            weights_tune = weights[sample_idx] if weights is not None else None
         else:
             X_tune = X
+            photo_keys_tune = photo_keys
+            weights_tune = weights
 
         coarse_candidates = FaceClusterer._estimate_eps_candidates(
             X_tune,
@@ -836,7 +1078,7 @@ class FaceClusterer:
         best_score = -1.0
         best_debug = {}
         precomputed_dist = (
-            FaceClusterer._compute_rerank_distance(X_tune)
+            FaceClusterer._compute_rerank_distance(X_tune, photo_keys=photo_keys_tune)
             if method == "rerank" and 6 <= len(X_tune) <= LARGE_N_AGGLOMERATIVE_LIMIT
             else None
         )
@@ -850,6 +1092,8 @@ class FaceClusterer:
                 target_people=target_people,
                 target_max_dist=target_max_eps,
                 precomputed_dist=precomputed_dist,
+                photo_keys=photo_keys_tune,
+                weights=weights_tune,
             )
             score, debug = FaceClusterer._score_clustering(
                 X_tune,
@@ -887,6 +1131,8 @@ class FaceClusterer:
                 target_people=target_people,
                 target_max_dist=target_max_eps,
                 precomputed_dist=precomputed_dist,
+                photo_keys=photo_keys_tune,
+                weights=weights_tune,
             )
             score, debug = FaceClusterer._score_clustering(
                 X_tune,
@@ -941,19 +1187,33 @@ class FaceClusterer:
         )
 
         emb_map: dict[str, np.ndarray] = {}
+        photo_map: dict[str, str | None] = {}
+        quality_map: dict[str, float] = {}
         for face in faces_metadata:
+            fid = face["id"]
+            pk = str(face.get("original_image") or "").strip() or None
+            if pk is not None:
+                photo_map[fid] = pk
+            q_val = face.get("quality")
+            if isinstance(q_val, (int, float)):
+                quality_map[fid] = float(np.clip(q_val, 0.20, 1.0))
             emb = face.get("embedding")
             if not emb:
                 continue
             vec = np.asarray(emb, dtype=np.float32)
             norm = float(np.linalg.norm(vec))
             if norm > 0.0:
-                emb_map[face["id"]] = vec / norm
+                emb_map[fid] = vec / norm
 
         unid_faces: list[str] = []
         non_unid_groups: list[dict] = []
         for grp in clustered_groups.values():
             cid = grp.get("cluster_id", "")
+            for f in grp.get("faces", []):
+                if f["id"] not in photo_map:
+                    pk_grp = str(f.get("original_image") or "").strip() or None
+                    if pk_grp is not None:
+                        photo_map[f["id"]] = pk_grp
             if cid == "person_unidentified" or cid.startswith("person_unidentified_"):
                 for f in grp.get("faces", []):
                     if f["id"] in emb_map:
@@ -991,20 +1251,24 @@ class FaceClusterer:
 
         target_entries = []
         for grp in targets:
-            vecs = [emb_map[f["id"]] for f in grp.get("faces", []) if f["id"] in emb_map]
-            if not vecs:
+            grp_faces = grp.get("faces", [])
+            valid_fids = [f["id"] for f in grp_faces if f["id"] in emb_map]
+            if not valid_fids:
                 continue
-            mat = np.stack(vecs, axis=0).astype(np.float32)
-            centroid = np.mean(mat, axis=0)
+            mat = np.stack([emb_map[fid] for fid in valid_fids], axis=0).astype(np.float32)
+            w_arr = np.array([quality_map.get(fid, 1.0) for fid in valid_fids], dtype=np.float32)[:, None]
+            centroid = np.sum(mat * w_arr, axis=0)
             c_norm = float(np.linalg.norm(centroid))
             if c_norm > 0.0:
                 centroid = centroid / c_norm
+            photos = {photo_map[f["id"]] for f in grp_faces if photo_map.get(f["id"]) is not None}
             target_entries.append(
                 {
                     "cluster_id": grp["cluster_id"],
                     "person_name": grp.get("person_name", ""),
                     "mat": mat,
                     "centroid": centroid,
+                    "photos": photos,
                 }
             )
 
@@ -1016,16 +1280,15 @@ class FaceClusterer:
                 "total_unidentified": len(unid_faces),
             }
 
-        assignments: dict[str, dict] = {}
-        num_targets = len(target_entries)
+        scored_unid = []
         for fid in unid_faces:
             x = emb_map[fid]
-            best_score = -1.0
-            second_score = -1.0
-            best_target = None
-
+            pk = photo_map.get(fid)
+            candidates = []
             for entry in target_entries:
                 if entry["centroid"].shape != x.shape:
+                    continue
+                if pk is not None and pk in entry["photos"]:
                     continue
                 c_sim = float(np.dot(x, entry["centroid"]))
                 face_sims = entry["mat"] @ x
@@ -1035,23 +1298,32 @@ class FaceClusterer:
                 else:
                     top_mean = float(np.mean(face_sims))
                 score = 0.65 * c_sim + 0.35 * top_mean
-
-                if score > best_score:
-                    second_score = best_score
-                    best_score = score
-                    best_target = entry
-                elif score > second_score:
-                    second_score = score
-
-            if best_target is None:
+                candidates.append((score, entry))
+            if not candidates:
                 continue
-            effective_second = -1.0 if num_targets == 1 else second_score
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            scored_unid.append((candidates[0][0], fid, pk, candidates))
+
+        scored_unid.sort(key=lambda item: item[0], reverse=True)
+        assignments: dict[str, dict] = {}
+        for _, fid, pk, candidates in scored_unid:
+            valid = [
+                (score, entry)
+                for score, entry in candidates
+                if pk is None or pk not in entry["photos"]
+            ]
+            if not valid:
+                continue
+            best_score, best_target = valid[0]
+            effective_second = -1.0 if len(valid) == 1 else valid[1][0]
             if best_score >= sim_thresh and (best_score - effective_second) >= float(min_margin):
                 assignments[fid] = {
                     "cluster_id": best_target["cluster_id"],
                     "person_name": best_target["person_name"],
                     "score": round(best_score, 4),
                 }
+                if pk is not None:
+                    best_target["photos"].add(pk)
 
         return {
             "assignments": assignments,

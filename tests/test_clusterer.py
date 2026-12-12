@@ -332,3 +332,162 @@ def test_assign_unidentified_multiview_matches_angled_face_and_rejects_noise():
     assert "u_a" in res["assignments"]
     assert res["assignments"]["u_a"]["cluster_id"] == "person_group_0"
     assert "u_noise" not in res["assignments"]
+
+
+def test_same_photo_cannot_link_across_methods_and_target_merge():
+    dim = 64
+    base_a = np.array(make_unit_vec(301, dim=dim), dtype=np.float64)
+    ortho = np.zeros(dim, dtype=np.float64)
+    ortho[10] = 1.0
+    ortho -= np.dot(ortho, base_a) * base_a
+    ortho /= np.linalg.norm(ortho)
+
+    # Lookalike "twins" (~0.92 cosine sim) photographed together in photos 1..3
+    twin_b = 0.92 * base_a + np.sqrt(1.0 - 0.92**2) * ortho
+    twin_b /= np.linalg.norm(twin_b)
+
+    faces = []
+    for idx in range(1, 4):
+        photo = f"/photos/group_0{idx}.jpg"
+        faces.append(
+            {
+                "id": f"a{idx}",
+                "original_image": photo,
+                "embedding": make_perturbed_vec(base_a.tolist(), 0.005, seed=10 + idx),
+            }
+        )
+        faces.append(
+            {
+                "id": f"b{idx}",
+                "original_image": photo,
+                "embedding": make_perturbed_vec(twin_b.tolist(), 0.005, seed=50 + idx),
+            }
+        )
+
+    for method in ("agglomerative", "rerank", "chinese_whispers"):
+        upd, _ = FaceClusterer.cluster_faces(
+            faces, eps=0.35, min_samples=2, method=method, target_people=1
+        )
+        by_id = {f["id"]: f["cluster_id"] for f in upd}
+        assert by_id["a1"] == by_id["a2"] == by_id["a3"]
+        assert by_id["b1"] == by_id["b2"] == by_id["b3"]
+        for idx in range(1, 4):
+            assert by_id[f"a{idx}"] != by_id[f"b{idx}"]
+
+    # Also test sparse Chinese Whispers directly with same-photo constraint
+    X = FaceClusterer._prepare_embeddings(faces)
+    photo_keys = FaceClusterer._extract_photo_keys(faces)
+    sparse_labels = FaceClusterer._fit_chinese_whispers(
+        X, eps=0.35, min_samples=2, sparse_threshold=2, photo_keys=photo_keys
+    )
+    for idx in range(3):
+        assert sparse_labels[2 * idx] != sparse_labels[2 * idx + 1]
+
+
+def test_same_photo_cannot_link_in_noise_rescue_and_multiview_assign():
+    dim = 64
+    va = np.array(make_unit_vec(401, dim=dim), dtype=np.float64)
+    ortho = np.zeros(dim, dtype=np.float64)
+    ortho[15] = 1.0
+    ortho -= np.dot(ortho, va) * va
+    ortho /= np.linalg.norm(ortho)
+    vb = 0.85 * va + np.sqrt(1.0 - 0.85**2) * ortho
+    vb /= np.linalg.norm(vb)
+
+    # Borderline noise rescue: noise face is closer to cluster A than B,
+    # but shares photo p1.jpg with a1 -> must refuse A!
+    X = np.stack([va, va, vb, vb, va], axis=0).astype(np.float32)
+    labels = np.array([0, 0, 1, 1, -1], dtype=int)
+    pkeys = ["p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg", "p1.jpg"]
+    rescued = FaceClusterer._assign_borderline_noise(
+        X, labels, max_dist=0.45, min_margin=0.02, photo_keys=pkeys
+    )
+    assert rescued[4] != 0
+
+    # Multi-view unidentified assign: u_conflict is close to Alice but already appears in Alice's p1.jpg;
+    # u_twin_1 and u_twin_2 share p9.jpg -> at most one can be assigned to Bob.
+    faces_meta = [
+        {"id": "a1", "original_image": "p1.jpg", "embedding": va.tolist()},
+        {"id": "a2", "original_image": "p2.jpg", "embedding": va.tolist()},
+        {"id": "a3", "original_image": "p3.jpg", "embedding": va.tolist()},
+        {"id": "b1", "original_image": "p4.jpg", "embedding": vb.tolist()},
+        {"id": "b2", "original_image": "p5.jpg", "embedding": vb.tolist()},
+        {"id": "b3", "original_image": "p6.jpg", "embedding": vb.tolist()},
+        {"id": "u_conflict", "original_image": "p1.jpg", "embedding": make_perturbed_vec(va.tolist(), 0.02, 7)},
+        {"id": "u_same_1", "original_image": "p9.jpg", "embedding": make_perturbed_vec(vb.tolist(), 0.01, 8)},
+        {"id": "u_same_2", "original_image": "p9.jpg", "embedding": make_perturbed_vec(vb.tolist(), 0.02, 9)},
+    ]
+    groups = {
+        "g0": {"cluster_id": "g0", "person_name": "Alice", "faces": [{"id": "a1"}, {"id": "a2"}, {"id": "a3"}]},
+        "g1": {"cluster_id": "g1", "person_name": "Bob", "faces": [{"id": "b1"}, {"id": "b2"}, {"id": "b3"}]},
+        "person_unidentified": {
+            "cluster_id": "person_unidentified",
+            "person_name": "Unidentified",
+            "faces": [{"id": "u_conflict"}, {"id": "u_same_1"}, {"id": "u_same_2"}],
+        },
+    }
+    res = FaceClusterer.assign_unidentified_multiview(
+        faces_meta, groups, min_similarity=0.50, min_margin=0.02
+    )
+    assigned = res["assignments"]
+    if "u_conflict" in assigned:
+        assert assigned["u_conflict"]["cluster_id"] != "g0"
+    bob_from_p9 = [
+        fid for fid in ("u_same_1", "u_same_2")
+        if fid in assigned and assigned[fid]["cluster_id"] == "g1"
+    ]
+    assert len(bob_from_p9) <= 1
+
+
+def test_sparse_reciprocal_weighting_suppresses_asymmetric_hub_bridge():
+    dim = 64
+    u = np.zeros(dim, dtype=np.float64)
+    u[0] = 1.0
+    v = np.zeros(dim, dtype=np.float64)
+    v[1] = 1.0
+
+    # 8 tight members in cluster A, 8 in cluster B, plus 1 bridge face equidistant to both (~0.707)
+    embs = (
+        [make_perturbed_vec(u.tolist(), 0.005, i) for i in range(8)]
+        + [make_perturbed_vec(v.tolist(), 0.005, 100 + i) for i in range(8)]
+    )
+    bridge = (u + v) / np.linalg.norm(u + v)
+    embs.append(bridge.tolist())
+
+    X = np.array(embs, dtype=np.float32)
+    labels = FaceClusterer._fit_chinese_whispers(
+        X, eps=0.35, min_samples=2, top_k=6, sparse_threshold=5, reciprocal_boost=True, asymmetric_damp=0.25
+    )
+    assert len(set(labels[:8])) == 1
+    assert len(set(labels[8:16])) == 1
+    assert labels[0] != labels[8]
+
+
+def test_quality_weighted_centroid_and_best_avatar_ordering():
+    dim = 64
+    u = np.zeros(dim, dtype=np.float64)
+    u[0] = 1.0
+    v = np.zeros(dim, dtype=np.float64)
+    v[1] = 1.0
+    tilted = 0.72 * u + np.sqrt(1.0 - 0.72**2) * v
+    tilted /= np.linalg.norm(tilted)
+
+    faces = [
+        {"id": "low_1", "original_image": "p1.jpg", "quality": 0.22, "embedding": tilted.tolist()},
+        {"id": "low_2", "original_image": "p2.jpg", "quality": 0.25, "embedding": tilted.tolist()},
+        {"id": "high_1", "original_image": "p3.jpg", "quality": 0.96, "embedding": u.tolist()},
+        {"id": "high_2", "original_image": "p4.jpg", "quality": 0.94, "embedding": u.tolist()},
+        {"id": "high_3", "original_image": "p5.jpg", "quality": 0.95, "embedding": u.tolist()},
+    ]
+    X = FaceClusterer._prepare_embeddings(faces)
+    weights = FaceClusterer._extract_quality_weights(faces)
+    labels = np.zeros(len(faces), dtype=int)
+
+    mean_unweighted = FaceClusterer._cluster_means(X, labels)[0]
+    mean_weighted = FaceClusterer._cluster_means(X, labels, weights=weights)[0]
+    assert float(np.dot(mean_weighted, u)) > float(np.dot(mean_unweighted, u))
+
+    _, groups = FaceClusterer.cluster_faces(faces, eps=0.40, min_samples=2)
+    main_grp = next(iter(groups.values()))
+    # Despite low_1 appearing first in input, a high-quality frontal face must become avatar (index 0)
+    assert main_grp["faces"][0]["id"].startswith("high_")

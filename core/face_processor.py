@@ -1091,6 +1091,57 @@ class FaceProcessor:
             return []
         return self.scan_decoded_image(img_path, img, cache_dir, max_dim=max_dim)
 
+    @staticmethod
+    def compute_face_quality(
+        face_orig,
+        aligned_face,
+        sharpness_val: float | None = None,
+    ) -> dict:
+        """
+        Compute per-face sharpness, frontal pose symmetry score, and combined quality
+        weight in [0.20, 1.0] from bounding box, 5 landmarks, and aligned crop.
+        """
+        if sharpness_val is None:
+            gray_face = cv2.cvtColor(aligned_face, cv2.COLOR_BGR2GRAY)
+            sharpness_val = float(cv2.Laplacian(gray_face, cv2.CV_64F).var())
+
+        w = max(0.0, float(face_orig[2]))
+        h = max(0.0, float(face_orig[3]))
+        face_px = min(w, h)
+        det_score = float(np.clip(face_orig[14], 0.0, 1.0))
+
+        lx, ly, rx, ry, nx, ny = [float(face_orig[i]) for i in range(4, 10)]
+        eye_dy = abs(ry - ly)
+        eye_dist = float(np.hypot(rx - lx, ry - ly))
+        if eye_dist < 1e-3:
+            pose_score = 0.5
+        else:
+            min_ex, max_ex = (lx, rx) if lx <= rx else (rx, lx)
+            if nx < min_ex or nx > max_ex:
+                outside = min(abs(nx - min_ex), abs(nx - max_ex))
+                yaw_score = max(0.0, 0.25 - outside / max(eye_dist, 1e-5))
+            else:
+                dl = abs(nx - lx)
+                dr = abs(rx - nx)
+                yaw_score = min(dl, dr) / max(dl, dr, 1e-5)
+            roll_score = max(0.0, 1.0 - (eye_dy / max(eye_dist, 1e-5)) * 1.5)
+            pose_score = float(np.clip(0.75 * yaw_score + 0.25 * roll_score, 0.0, 1.0))
+
+        sharp_norm = float(np.clip(float(sharpness_val) / 400.0, 0.0, 1.0))
+        size_norm = float(np.clip(face_px / 120.0, 0.0, 1.0))
+        quality = float(
+            np.clip(
+                0.20 + 0.80 * (0.35 * pose_score + 0.30 * sharp_norm + 0.20 * size_norm + 0.15 * det_score),
+                0.20,
+                1.0,
+            )
+        )
+        return {
+            "sharpness": round(float(sharpness_val), 2),
+            "pose_score": round(pose_score, 4),
+            "quality": round(quality, 4),
+        }
+
     def scan_decoded_image(
         self,
         img_path,
@@ -1190,11 +1241,11 @@ class FaceProcessor:
                 if np.sum(black_pixels) / (112 * 112) > self.MAX_BLACK_RATIO:
                     continue
 
-                # 2. Filter out blurry faces using configurable Laplacian Variance
-                if self.min_sharpness > 0:
-                    gray_face = cv2.cvtColor(aligned_face, cv2.COLOR_BGR2GRAY)
-                    if cv2.Laplacian(gray_face, cv2.CV_64F).var() < self.min_sharpness:
-                        continue
+                # 2. Always compute Laplacian sharpness for quality telemetry and optional filtering
+                gray_face = cv2.cvtColor(aligned_face, cv2.COLOR_BGR2GRAY)
+                sharpness_val = float(cv2.Laplacian(gray_face, cv2.CV_64F).var())
+                if self.min_sharpness > 0 and sharpness_val < self.min_sharpness:
+                    continue
 
                 # 2b. Filter out pixelated/mosaic blurred faces
                 diff_h = np.all(aligned_face[:, 1:] == aligned_face[:, :-1], axis=-1)
@@ -1202,7 +1253,8 @@ class FaceProcessor:
                 if (np.sum(diff_h) + np.sum(diff_v)) / (112 * 111 * 2) > 0.12:
                     continue
 
-                valid_candidates.append((int(x), int(y), int(width), int(height), score, aligned_face))
+                q = self.compute_face_quality(face_orig, aligned_face, sharpness_val=sharpness_val)
+                valid_candidates.append((int(x), int(y), int(width), int(height), score, aligned_face, q))
             except Exception as e:
                 logger.warning("Face alignment/filter error on face %s of %s: %s", idx, img_path.name, e)
 
@@ -1219,7 +1271,7 @@ class FaceProcessor:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
         results = []
-        for (x, y, width, height, score, aligned_face), feature_list in zip(valid_candidates, embeddings):
+        for (x, y, width, height, score, aligned_face, q), feature_list in zip(valid_candidates, embeddings):
             face_id = str(uuid.uuid4())
             crop_filename = f"{face_id}.jpg"
             crop_path = cache_dir / crop_filename
@@ -1239,6 +1291,9 @@ class FaceProcessor:
                 "crop_path": str(crop_path),
                 "bbox": [x, y, width, height],
                 "score": score,
+                "sharpness": q["sharpness"],
+                "pose_score": q["pose_score"],
+                "quality": q["quality"],
                 "embedding": feature_list,
             })
 
