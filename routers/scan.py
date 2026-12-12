@@ -98,16 +98,21 @@ def get_system_info():
 def choose_directory():
     """Launch tkinter folder chooser in a dedicated subprocess (safe off main thread)."""
     script = (
-        "import os, tkinter as tk; from tkinter import filedialog; "
+        "import os, sys, tkinter as tk; from tkinter import filedialog; "
         "root = tk.Tk(); root.withdraw(); root.attributes('-topmost', True); "
         "d = filedialog.askdirectory(title='Chọn thư mục'); root.destroy(); "
-        "print(os.path.abspath(d) if d else '')"
+        "out = os.path.abspath(d) if d else ''; "
+        "sys.stdout.buffer.write(out.encode('utf-8'))"
     )
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     try:
         proc = subprocess.run(
             [sys.executable, "-c", script],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
             timeout=120,
         )
         if proc.returncode != 0:
