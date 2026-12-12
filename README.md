@@ -4,72 +4,113 @@
 
 [![FastAPI](https://img.shields.io/badge/FastAPI-005571?style=for-the-badge&logo=fastapi)](https://fastapi.tiangolo.com/)
 [![Python](https://img.shields.io/badge/Python-3.9+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![OpenCV](https://img.shields.io/badge/OpenCV-5.0+-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)](https://opencv.org/)
+[![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-GPU_%7C_CPU-005CED?style=for-the-badge)](https://onnxruntime.ai/)
+[![OpenCV](https://img.shields.io/badge/OpenCV-4.9+-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)](https://opencv.org/)
 [![UI Style](https://img.shields.io/badge/UI--Style-Dark_Glassmorphism-purple?style=for-the-badge)](#)
 
-**Face Sorter** is a modern, high-performance web application designed to automatically detect, recognize, and organize faces from hundreds of collective photos (e.g. school yearbooks, graduation photos, corporate events) into structured individual directories. The user interface features an exceptionally premium **Dark Glassmorphism** aesthetic, offering an ultra-smooth, responsive, and visually stunning interactive experience.
+**Face Sorter** is a high-performance web application built to automatically detect, recognize, cluster, name, and organize faces from large yearbook and event photo collections into clean individual folders. Its **Dark Glassmorphism** interface is backed by a modular FastAPI + ONNX Runtime pipeline designed for both CPU multi-processing and GPU acceleration.
 
 ---
 
 ## ✨ Features
 
-### 🧠 1. State-of-the-Art Face Recognition AI
-- **Face Detection (Detection)**:
-  - **RetinaFace (High Accuracy)**: Powered by ONNX Runtime, offering outstanding precision and robust detection in tricky angles and difficult lighting conditions.
-  - **YuNet (Super Fast & Light)**: Built-in OpenCV wrapper, highly efficient and lightweight for quick scans.
-- **Feature Extraction & Identification (Recognition)**:
-  - **ArcFace ResNet50 (Balanced)**: 512-dimensional deep embedding representation with excellent balance between speed and precision.
-  - **ArcFace ResNet100 (Maximum Precision)**: A heavier 512-D deep architecture offering premium, state-of-the-art accuracy.
-  - **SFace (Super Fast & Light)**: 128-dimensional OpenCV model, optimized for low memory usage and lightning-fast comparisons.
-- **Automatic Clustering**: Powered by the **DBSCAN** density-based algorithm, which automatically groups highly similar faces into distinct clusters (individuals) without requiring you to pre-define the number of people.
+### 🧠 1. AI Face Recognition & Large-Scale Clustering
+- **Face Detection Models**:
+  - **SCRFD 10G (Default — Recommended for Group Photos)**: InsightFace 3-level FPN detector (`det_10g.onnx`, single-pass at 1280px), ideal for dense 30–40+ person class photos.
+  - **RetinaFace (Balanced)**: MobileNet0.25 ONNX detector with multi-scale passes.
+  - **YuNet (Super Fast & Light)**: Lightweight OpenCV detector for low-resource setups.
+- **Face Recognition Models**:
+  - **ArcFace ResNet50 (`w600k_r50` — Default)**: 512-dimensional embeddings with strong speed/accuracy balance.
+  - **Glint360K ResNet100 FP32 (`glintr100` — Maximum Precision)**: Full-precision 512-D ResNet100 model for maximum separability on similar-looking faces.
+  - **SFace (Super Fast & Light)**: 128-dimensional OpenCV model for lightweight comparisons.
+- **Clustering Algorithms & Quality Tuning**:
+  - **Agglomerative Average Linkage (Default)**: Prevents identity chaining bridges common in density-based clustering.
+  - **Sparse k-NN Chinese Whispers**: Memory-bounded chunked graph clustering (`float32`, `top_k=64`) that scales to **30,000+ faces** without OOM (automatically engaged above 4,000 faces even when Agglomerative is selected).
+  - **DBSCAN**: Classic density-based cosine clustering.
+  - **Model-Calibrated Auto-Tune & Sharpness Filter**: Configurable **Min Sharpness** slider (`0–400`, default `120`) and two-stage k-NN knee/cohesion `auto-tune`.
 
-### 📜 2. System Activity History Timeline
-- **Operations Log**: Keeps track of scan parameters, group renames, drag-and-drop face movements, merges, and machine learning feedback.
-- **Persistence**: Automatically saved to a local database (`data/history.json`).
-- **Timelined Feed**: Beautifully structured UI timeline feed showing styled event entries with full action details, color highlights, and timestamps.
-- **Dynamic Control**: Clear the system history safely directly from the dashboard controls.
+### ⚡ 2. GPU Acceleration & Performance Pipeline
+- **Automatic Hardware Selection**: Selects the fastest available ONNX Runtime execution provider in priority order:
+  1. `CUDAExecutionProvider` (NVIDIA GPU)
+  2. `DmlExecutionProvider` (Windows AMD / Intel / NVIDIA GPUs via DirectML — e.g., Radeon RX 6700 XT)
+  3. `ROCMExecutionProvider` (Linux AMD ROCm)
+  4. `OpenVINOExecutionProvider` (Intel acceleration)
+  5. `CPUExecutionProvider` (multi-process fallback; forceable via `FACE_SORTER_DEVICE=cpu`)
+- **Batched Recognition & GPU Prefetching**: Extracts face embeddings in dynamic ONNX batches (`batch_size=32`, automatic `batch=1` fallback) while a bounded `ThreadPoolExecutor` prefetches and decodes images in parallel to feed the GPU without memory spikes.
+- **Fast Sony `.ARW` RAW Support**: Extracts embedded full-size JPEG previews (`raw.extract_thumb()`) first before falling back to half-size RAW post-processing when `rawpy` is installed.
+- **Live Device Telemetry**: The UI automatically displays the active accelerator (`CUDA GPU`, `DirectML GPU`, `CPU`, etc.) via `GET /api/system-info`.
 
-### 🪄 2. Interactive Naming Wizard
-*A highly optimized step-by-step workflow designed for fast and intuitive human-in-the-loop naming.*
-- **Automatic Launch**: The app prompts you to launch the wizard immediately after scanning is complete.
-- **Intelligent Split View**:
-  - *Left Column*: Shows a large portrait avatar of the current group and a clean text input box which is automatically focused and pre-selected so you can start typing immediately.
-  - *Right Column*: Shows a gallery of all other face crops grouped in this cluster for visual cross-referencing, ensuring 100% correct identification.
-- **Keyboard Optimization**: Simply type the name and press <kbd>Enter</kbd> to automatically save and advance to the next person, or press <kbd>Escape</kbd> to dismiss. When all groups are named, a beautiful fullscreen confetti celebration will trigger!
+### 🧩 3. AI Active Learning (`Giúp AI học`)
+- Google Photos-style comparison quiz that surfaces borderline cluster pairs.
+- Confirms `must_link` / `cannot_link` constraints (scoped per source directory and face signature) and dynamically refines the clustering threshold offset.
 
-### 📂 3. Automatic Group/Collective Photos Filtering & Export
-- **Face Count Detection**: The app automatically analyzes and counts the number of detected faces in each original image.
-- **Dedicated Collective Directory**: Images with face counts greater than or equal to a configurable threshold (e.g. $\ge 5$ faces) are automatically designated as **Group Photos** and exported into a dedicated `Ảnh tập thể` folder.
-- **Flexible UI Controls on Sidebar**:
-  - Easily adjust the group photo threshold slider (from `3` to `10` faces).
-  - Enable **"Exclude group photos from individual folders"** checkbox to prevent large class/group photos from being copied into dozens of separate individual folders, keeping student folders extremely clean while saving significant disk space.
+### 🪄 4. Interactive Naming Wizard & Drag-and-Drop Tray
+- **Sequential Naming Wizard**: Split view with large representative portrait, all cluster face crops for verification, and keyboard shortcuts (<kbd>Enter</kbd> to save & advance, <kbd>Escape</kbd> to close).
+- **Multi-Select & Floating Sorting Tray**: Hold <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> to multi-select faces inside a group modal, drag them straight onto another person's card, or stage them in the bottom tray to create custom groups.
+- **Original Photo Lightbox**: Click any face crop to inspect the full original image with its exact bounding box overlay.
+
+### 📜 5. Activity History Timeline
+- Persists scan parameters, renames, face moves, group merges, and AI learning feedback locally in `data/history.json`.
+- Searchable/clearable timeline view with per-scan batch metrics and quick re-scan triggers.
+
+### 📂 6. Smart Group Photo Separation & Export
+- Automatically counts faces per original image and separates collective photos ($\ge$ configurable threshold `3–10`) into a dedicated `Ảnh tập thể` folder.
+- Supports excluding group photos from individual folders and three export layouts: **Flat**, **Person First (`person_first`)**, and **Subdir First (`subdir_first`)**.
 
 ---
 
 ## 🛠️ Architecture & Folder Structure
 
-### Tech Stack:
-- **Backend**: FastAPI (Python), OpenCV (YuNet & SFace), Scikit-Learn (DBSCAN).
-- **Frontend**: HTML5, Vanilla CSS3 (Custom Design Tokens, micro-animations), JavaScript ES6.
+### Tech Stack
+- **Backend**: FastAPI, Pydantic v2, ONNX Runtime (CPU / DirectML / CUDA / ROCm / OpenVINO), OpenCV, NumPy, Scikit-Learn.
+- **Frontend**: Semantic HTML5, Modular Vanilla CSS3 (Dark Glassmorphism tokens), Native ES6 Modules (`static/js/`).
+- **Testing**: Pytest + FastAPI `TestClient`.
 
-### Directory Layout:
+### Directory Layout
 ```text
 face-sorter/
-├── app.py                  # FastAPI API Server (Endpoints for scanning, renaming, exporting)
+├── app.py                      # FastAPI app factory & entry point
+├── schemas.py                  # Pydantic request/response validation schemas
+├── state.py                    # Thread-safe AppState, GPU prefetch & CPU pool orchestrator
+├── pyproject.toml              # Project metadata & pytest configuration
+├── requirements.txt            # Core Python dependencies
 ├── core/
-│   ├── clusterer.py        # DBSCAN face clustering logic
-│   ├── exporter.py         # Smart image exporter (Separates group photos & individual folders)
-│   └── face_processor.py   # OpenCV face detection and embeddings generator
-├── models/
-│   ├── face_detection_yunet_2023mar.onnx     # YuNet model weights
-│   └── face_recognition_sface_2021dec.onnx   # SFace model weights
-├── static/                 # Web assets
-│   ├── app.js              # Frontend UI logic (Wizard, Confetti, API integrations)
-│   ├── index.html          # Web application template
-│   └── styles.css          # Premium Dark Glassmorphism stylesheet
-├── README.md               # Main Project Documentation (English)
-├── README_VI.md            # Project Documentation (Vietnamese)
-└── .gitignore              # Git ignored files configuration
+│   ├── __init__.py
+│   ├── face_processor.py       # Provider selection, SCRFD/RetinaFace/YuNet, batched ArcFace/GlintR100
+│   ├── clusterer.py            # Agglomerative, Sparse Chinese Whispers, DBSCAN & auto-tune
+│   ├── face_learning.py        # Scoped must-link / cannot-link constraint store
+│   ├── exporter.py             # Safe path-guarded folder exporter & group-photo splitter
+│   └── history.py              # Atomic JSON activity & scan history store
+├── routers/
+│   ├── __init__.py
+│   ├── scan.py                 # Scan lifecycle, system-info, cache, and safe original-photo endpoints
+│   ├── clusters.py             # Clustering, auto-tune, rename, and batch face moves
+│   ├── learning.py             # Active learning pair suggestion & feedback endpoints
+│   ├── export.py               # Export execution endpoint
+│   └── history.py              # Activity & scan history endpoints
+├── models/                     # ONNX weights (auto-downloaded on first scan if LFS pointers)
+├── static/
+│   ├── index.html
+│   ├── styles.css
+│   └── js/
+│       ├── main.js             # App bootstrap, event wiring & keyboard accessibility
+│       ├── state.js            # Client state & DOM registry
+│       ├── utils.js            # apiFetch, dialogs, toasts, escaping & focus trapping
+│       ├── scan.js             # Scan polling, progress & cache/export triggers
+│       ├── grid.js             # People grid, sorting, filters & visualizers
+│       ├── modal.js            # Group modal, multi-select, drag-drop & lightbox
+│       ├── tray.js             # Floating bottom face-sorting tray
+│       ├── wizard.js           # Sequential naming wizard & confetti celebration
+│       ├── learn.js            # Active learning quiz modal
+│       └── history.js          # History metrics table & timeline
+└── tests/
+    ├── conftest.py
+    ├── test_api.py
+    ├── test_clusterer.py
+    ├── test_exporter.py
+    ├── test_face_learning.py
+    ├── test_face_processor.py
+    └── test_history.py
 ```
 
 ---
@@ -77,60 +118,71 @@ face-sorter/
 ## 🚀 Installation & Quick Start
 
 ### 1. Prerequisites
-Ensure you have **Python 3.9 or higher** installed on Windows, macOS, or Linux.
+- **Python 3.9+** (Python **3.12** recommended) on Windows, Linux, or macOS.
+- Model weights (`det_10g.onnx`, `w600k_r50.onnx`, `glintr100.onnx`, etc.) are automatically downloaded into `models/` on first use if not already present locally.
 
-### 2. Clone the Repository
+### 2. Clone & Create Virtual Environment
 ```bash
 git clone https://github.com/FeurisPT2/face-sorter.git
 cd face-sorter
-```
-
-### 3. Set Up a Virtual Môi Trường (Virtual Environment)
-```bash
-# Create virtual environment
 python -m venv .venv
 
-# Activate virtual environment
-# On Linux/macOS:
+# Linux / macOS:
 source .venv/bin/activate
-# On Windows (Command Prompt):
+# Windows (Command Prompt):
 .venv\Scripts\activate
-# On Windows (PowerShell):
+# Windows (PowerShell):
 .venv\Scripts\Activate.ps1
 ```
 
-### 4. Install Dependencies
+### 3. Install Dependencies
+
+**Standard (CPU):**
 ```bash
 pip install --upgrade pip
 pip install -r requirements.txt
-# Optional for Sony .arw RAW files:
-pip install rawpy
 ```
 
-### 5. Launch the Application
+**GPU Acceleration (choose one matching your GPU):**
+- **Windows AMD / Intel / NVIDIA GPUs (DirectML — e.g. Radeon RX 6700 XT):**
+  ```powershell
+  pip uninstall -y onnxruntime
+  pip install onnxruntime-directml
+  ```
+- **NVIDIA GPUs (CUDA):**
+  ```bash
+  pip uninstall -y onnxruntime
+  pip install onnxruntime-gpu
+  ```
+- **Optional Sony `.ARW` RAW support:**
+  ```bash
+  pip install rawpy
+  ```
+
+### 4. Launch the Application
 ```bash
-python -m uvicorn app:app --reload --port 8000
+python -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
-Open your web browser and navigate to: [http://localhost:8000](http://localhost:8000).
+Open your browser at [http://127.0.0.1:8000](http://127.0.0.1:8000). Check the worker slider hint in the sidebar to verify your detected AI device (e.g. `DirectML GPU`, `CUDA GPU`, or `CPU`).
+
+### 5. Run Tests
+```bash
+pip install -e ".[dev]"
+pytest -v tests/
+```
 
 ---
 
 ## 💡 How to Use
 
-1. **Step 1: Set Up Directories**
-   - Enter the absolute directory path containing your yearbook photos into **"Thư mục ảnh gốc" (Source Directory)**. (Or click the *"Tạo ảnh mẫu thử nghiệm nhanh"* button to automatically download famous historical portrait samples to test immediately).
-2. **Step 2: Run AI Face Scanning**
-   - Click **"Quét khuôn mặt AI" (Scan Faces)** and watch the real-time scanning progress bar on the main panel.
-3. **Step 3: Interactive Naming**
-   - Once completed, accept the prompt to start the **Interactive Naming Wizard**.
-   - Type each person's name and hit <kbd>Enter</kbd> to sequentially save and proceed.
-   - You can also drag-and-drop face crops directly onto any person's card in the main grid if there are any misclassifications.
-4. **Step 4: Configure & Export**
-   - Enter your target output path in **"Thư mục xuất" (Export Directory)**.
-   - Adjust the **Ngưỡng ảnh tập thể (Group Photo Threshold)** and choose whether to exclude group photos from individual folders.
-   - Click **"Xuất thư mục phân loại" (Export Organized Folders)**.
+1. **Select Source Directory**: Enter an absolute folder path (or network-mapped drive such as `Z:\PTS` on Windows) in **"Thư mục ảnh gốc"**, or click *"Tạo ảnh mẫu thử nghiệm nhanh"* to test with sample portraits.
+2. **Choose AI Models & Scan**: Pick Detector (`SCRFD 10G`), Recognizer (`ArcFace ResNet50` or `Glint360K R100`), Min Sharpness, and click **"Quét khuôn mặt AI"**.
+3. **Review, Learn & Name**:
+   - Run **"Giúp AI học"** for borderline face pairs if needed.
+   - Use **"Đặt tên từng người"** (Naming Wizard) or click any card to inspect/drag-and-drop faces.
+4. **Export**: Enter **"Thư mục xuất"**, set the **Group Photo Threshold** and folder structure, then click **"Xuất thư mục phân loại"**.
 
 ---
 
 ## 📄 License
-This project is licensed under the **MIT License** - you are free to use, modify, and distribute it for both personal and commercial purposes.
+This project is licensed under the **MIT License**.

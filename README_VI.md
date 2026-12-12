@@ -2,91 +2,132 @@
 
 🌐 [Read the English version here](./README.md)
 
-**Face Sorter** là một ứng dụng web hiện đại, mạnh mẽ, sử dụng trí tuệ nhân tạo (AI) tiên tiến để tự động phát hiện, nhận dạng và phân loại khuôn mặt từ hàng trăm bức ảnh kỷ yếu tập thể thành các thư mục cá nhân riêng biệt. Giao diện người dùng được thiết kế tỉ mỉ theo phong cách **Dark Glassmorphism** siêu cao cấp, mang lại trải nghiệm mượt mà và trực quan vượt trội.
+[![FastAPI](https://img.shields.io/badge/FastAPI-005571?style=for-the-badge&logo=fastapi)](https://fastapi.tiangolo.com/)
+[![Python](https://img.shields.io/badge/Python-3.9+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-GPU_%7C_CPU-005CED?style=for-the-badge)](https://onnxruntime.ai/)
+[![OpenCV](https://img.shields.io/badge/OpenCV-4.9+-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)](https://opencv.org/)
+[![UI Style](https://img.shields.io/badge/UI--Style-Dark_Glassmorphism-purple?style=for-the-badge)](#)
+
+**Face Sorter** là ứng dụng web hiệu năng cao giúp tự động phát hiện, nhận diện, gom nhóm, đặt tên và xuất hàng nghìn bức ảnh kỷ yếu/sự kiện thành từng thư mục cá nhân riêng biệt. Giao diện **Dark Glassmorphism** hiện đại kết hợp pipeline FastAPI + ONNX Runtime hỗ trợ cả đa luồng CPU lẫn tăng tốc GPU.
 
 ---
 
 ## ✨ Các tính năng nổi bật
 
-### 🧠 1. Công nghệ AI Nhận Diện Khuôn Mặt Tối Tân
-- **Phát hiện khuôn mặt (Face Detection)**:
-  - **RetinaFace (Chính xác cao)**: Chạy qua ONNX Runtime, mang lại độ chính xác cực cao, nhận dạng tốt ở các góc nghiêng khó và điều kiện ánh sáng phức tạp.
-  - **YuNet (Siêu nhanh & Nhẹ)**: Được gói gọn trực tiếp qua OpenCV, xử lý nhanh chóng với tài nguyên phần cứng cực nhẹ.
-- **Trích xuất đặc trưng & Nhận dạng (Face Recognition)**:
-  - **ArcFace ResNet50 (Cân bằng)**: Vector đặc trưng 512 chiều hiệu suất cao, cân bằng hoàn hảo giữa tốc độ xử lý và độ chính xác.
-  - **ArcFace ResNet100 (Chính xác tối đa)**: Mô hình mạng ResNet100 nặng 512 chiều cho khả năng phân biệt nhận diện đỉnh cao.
-  - **SFace (Siêu nhanh & Nhẹ)**: Mô hình của OpenCV tạo embeddings 128 chiều, tối ưu cho máy cấu hình yếu và tốc độ so khớp chớp nhoáng.
-- **Tự động gom nhóm (Clustering)**: Thuật toán gom nhóm mật độ **DBSCAN** tự động gom các khuôn mặt có độ tương đồng cao vào cùng một nhóm (một người) mà không cần khai báo số lượng người trước.
+### 🧠 1. AI Nhận Diện & Phân Cụm Khuôn Mặt
+- **Mô hình phát hiện khuôn mặt (Detection)**:
+  - **SCRFD 10G (Mặc định — Khuyên dùng cho ảnh tập thể)**: Bộ phát hiện FPN 3 tầng của InsightFace (`det_10g.onnx`, quét 1 lượt ở 1280px), bắt tốt khuôn mặt nhỏ trong ảnh lớp 30–40+ người.
+  - **RetinaFace (Cân bằng)**: Mô hình ONNX MobileNet0.25 đa tỷ lệ.
+  - **YuNet (Siêu nhanh & Nhẹ)**: Bộ phát hiện tích hợp sẵn của OpenCV cho máy cấu hình nhẹ.
+- **Mô hình trích xuất đặc trưng (Recognition)**:
+  - **ArcFace ResNet50 (`w600k_r50` — Mặc định)**: Vector 512 chiều cân bằng tối ưu giữa tốc độ và độ chính xác.
+  - **Glint360K ResNet100 FP32 (`glintr100` — Cực nét)**: Mô hình ResNet100 FP32 512 chiều cho độ phân biệt tối đa với các khuôn mặt dễ nhầm.
+  - **SFace (Siêu nhanh & Nhẹ)**: Vector 128 chiều gọn nhẹ từ OpenCV.
+- **Thuật toán phân cụm & tinh chỉnh chất lượng**:
+  - **Agglomerative Average Linkage (Mặc định)**: Hạn chế hiện tượng nối cầu gộp nhầm người khác nhau.
+  - **Sparse k-NN Chinese Whispers**: Đồ thị thưa theo từng chunk (`float32`, `top_k=64`) giúp phân cụm **30,000+ khuôn mặt** mà không bị tràn RAM (tự động kích hoạt khi vượt quá 4,000 khuôn mặt).
+  - **DBSCAN**: Phân cụm cosine theo mật độ cổ điển.
+  - **Lọc độ nét & Tự động tối ưu (`auto-tune`)**: Thanh trượt **Lọc độ nét tối thiểu** (`0–400`, mặc định `120`) cùng bộ dò ngưỡng tối ưu theo từng model nhận diện.
 
-### 📜 2. Trang hiển thị Lịch sử Hoạt động Hệ thống
-- **Ghi nhật ký chi tiết**: Ghi lại lịch sử thông số các lần quét ảnh, thao tác đổi tên người dùng, di chuyển khuôn mặt kéo thả, gộp nhóm và phản hồi AI học máy.
-- **Lưu trữ dữ liệu**: Tự động đồng bộ và lưu trữ cục bộ dưới tệp cơ sở dữ liệu `data/history.json`.
-- **Dòng thời gian timeline sinh động**: Giao diện timeline kính mờ tuyệt đẹp hiển thị chi tiết nội dung sự kiện, ảnh thẻ trực quan, mã màu nổi bật cho từng loại hành động và mốc thời gian rõ ràng.
-- **Điều khiển trực quan**: Cho phép dọn dẹp xoá lịch sử an toàn chỉ với một cú click từ bảng điều khiển.
+### ⚡ 2. Tăng Tốc GPU & Pipeline Xử Lý Dữ Liệu Lớn
+- **Tự động nhận diện phần cứng tăng tốc**: Chọn ONNX Runtime provider theo thứ tự ưu tiên:
+  1. `CUDAExecutionProvider` (GPU NVIDIA)
+  2. `DmlExecutionProvider` (GPU AMD / Intel / NVIDIA trên Windows qua DirectML — ví dụ Radeon RX 6700 XT)
+  3. `ROCMExecutionProvider` (GPU AMD ROCm trên Linux)
+  4. `OpenVINOExecutionProvider` (Tăng tốc Intel)
+  5. `CPUExecutionProvider` (Chạy đa tiến trình CPU; có thể ép qua biến `FACE_SORTER_DEVICE=cpu`)
+- **Batch Inference & Nạp trước ảnh song song**: Gom khuôn mặt trong mỗi ảnh để chạy batch ArcFace (`batch_size=32`, tự fallback `batch=1`), kết hợp `ThreadPoolExecutor` giới hạn hàng đợi đọc/giải mã ảnh trước để nuôi GPU liên tục mà không ngốn RAM (rất hiệu quả khi đọc ảnh qua ổ mạng LAN/Wi-Fi).
+- **Đọc nhanh ảnh RAW Sony (`.ARW`)**: Tự động ưu tiên trích xuất ảnh JPEG nhúng sẵn (`raw.extract_thumb()`) trước khi fallback sang `raw.postprocess()` khi đã cài `rawpy`.
+- **Hiển thị thiết bị AI trực tiếp**: Thanh trượt số luồng trên giao diện tự động cập nhật tên thiết bị qua `GET /api/system-info` (ví dụ `DirectML GPU`, `CUDA GPU`, `CPU`).
 
-### 🪄 2. Trình đặt tên từng người tuần tự (Interactive Naming Wizard)
-*Đây là tính năng độc quyền giúp tối ưu hoá tối đa trải nghiệm đặt tên thành viên sau phân loại.*
-- **Tự động kích hoạt**: Ngay sau khi quét xong, ứng dụng sẽ đề xuất mở trình đặt tên tuần tự.
-- **Thiết kế phân vùng thông minh**:
-  - *Cột bên trái*: Xem ảnh chân dung đại diện phóng to cùng ô nhập liệu được tự động focus và chọn sẵn văn bản để bạn gõ tên ngay lập tức.
-  - *Cột bên phải*: Hiển thị danh sách tất cả các ảnh khuôn mặt nhỏ được gom vào nhóm này để đối chiếu chéo, giúp bạn nhận diện chính xác 100%.
-- **Tối ưu phím tắt**: Nhập tên xong chỉ cần ấn `Enter` để Lưu & Tự động nhảy sang người tiếp theo, hoặc ấn `Escape` để đóng nhanh. Khi hoàn thành người cuối cùng, hiệu ứng pháo hoa confetti cực đẹp sẽ bùng nổ ăn mừng!
+### 🧩 3. Giúp AI Học (Active Learning kiểu Google Photos)
+- Đưa ra các cặp khuôn mặt nằm ở vùng ranh giới để người dùng xác nhận **Cùng một người** / **Khác người**.
+- Lưu ràng buộc `must_link` / `cannot_link` theo từng thư mục nguồn & chữ ký khuôn mặt, đồng thời tự tinh chỉnh độ lệch ngưỡng cho các lần phân cụm sau.
 
-### 📂 3. Tự động gom & tách biệt Ảnh tập thể (Group Photos Export)
-- **Tự động nhận diện**: Hệ thống tự động phân tích và đếm số lượng khuôn mặt trên mỗi bức ảnh gốc.
-- **Xuất thư mục riêng biệt**: Ảnh có số lượng khuôn mặt lớn hơn hoặc bằng ngưỡng quy định (ví dụ $\ge 5$ mặt) sẽ được tự động xếp vào danh mục riêng **`Ảnh tập thể`**.
-- **Cấu hình trực quan trên Sidebar**:
-  - Tuỳ chỉnh ngưỡng ảnh tập thể linh hoạt bằng thanh trượt (từ `3` đến `10` khuôn mặt).
-  - Tuỳ chọn **"Loại bỏ ảnh tập thể khỏi thư mục riêng của từng người"** giúp tránh hiện tượng một ảnh tập thể cả lớp bị sao chép lặp lại vào hàng chục thư mục cá nhân gây lãng phí bộ nhớ và làm nhiễu thư mục của từng người.
+### 🪄 4. Trình Đặt Tên Tuần Tự & Khay Kéo Thả Đa Chọn
+- **Interactive Naming Wizard**: Cột trái phóng to ảnh đại diện và ô nhập tên tự focus, cột phải đối chiếu toàn bộ ảnh mặt trong cụm; hỗ trợ phím tắt <kbd>Enter</kbd> để lưu & chuyển tiếp và <kbd>Escape</kbd> để đóng.
+- **Chọn nhiều & Khay sắp xếp nổi**: Giữ <kbd>Ctrl</kbd>/<kbd>Cmd</kbd> để chọn nhiều mặt trong Modal chi tiết, kéo thả trực tiếp sang thẻ người khác hoặc gom vào khay đáy màn hình để tách thành nhóm mới.
+- **Lightbox xem ảnh gốc**: Click vào bất kỳ thumbnail khuôn mặt nào để xem ảnh gốc kèm khung nhận diện (bounding box).
+
+### 📜 5. Lịch Sử Hoạt Động Hệ Thống
+- Lưu trữ tự động vào `data/history.json` (thông số từng lô quét, đổi tên, di chuyển mặt, gộp nhóm, phản hồi huấn luyện AI).
+- Hiển thị bảng thống kê lô quét, dòng thời gian hoạt động và hỗ trợ quét lại nhanh.
+
+### 📂 6. Tự Động Tách Ảnh Tập Thể & Xuất Kết Quả
+- Tự động đếm số khuôn mặt trong mỗi ảnh gốc; ảnh có số mặt $\ge$ ngưỡng cài đặt (`3–10`) sẽ được tách vào thư mục riêng **`Ảnh tập thể`**.
+- Tuỳ chọn loại bỏ ảnh tập thể khỏi thư mục riêng của từng học sinh và 3 cấu trúc thư mục xuất: **Phẳng (`flat`)**, **Thành viên trước (`person_first`)**, **Thư mục con trước (`subdir_first`)**.
 
 ---
 
 ## 🛠️ Kiến trúc công nghệ & Cấu trúc thư mục
 
-### Công nghệ sử dụng:
-- **Backend**: FastAPI (Python), OpenCV (YuNet & SFace), Scikit-Learn (DBSCAN gom cụm).
-- **Frontend**: HTML5, Vanilla CSS3 (Custom Design Tokens, animations), JavaScript ES6.
+### Công nghệ sử dụng
+- **Backend**: FastAPI, Pydantic v2, ONNX Runtime (CPU / DirectML / CUDA / ROCm / OpenVINO), OpenCV, NumPy, Scikit-Learn.
+- **Frontend**: HTML5, Vanilla CSS3 (Design Tokens Dark Glassmorphism), JavaScript ES6 Modules (`static/js/`).
+- **Kiểm thử**: Pytest + FastAPI `TestClient`.
 
-### Sơ đồ thư mục:
+### Sơ đồ thư mục
 ```text
 face-sorter/
-├── app.py                  # API Server FastAPI (Các endpoints nhận dạng, quét, đổi tên, xuất file)
+├── app.py                      # Điểm khởi chạy & factory ứng dụng FastAPI
+├── schemas.py                  # Mô hình dữ liệu Pydantic kiểm tra request/response
+├── state.py                    # AppState thread-safe, điều phối GPU prefetch & CPU pool
+├── pyproject.toml              # Cấu hình dự án & pytest
+├── requirements.txt            # Thư viện Python cốt lõi
 ├── core/
-│   ├── clusterer.py        # Thuật toán gom cụm khuôn mặt sử dụng DBSCAN
-│   ├── exporter.py         # Bộ xuất ảnh thông minh (Phân loại thư mục cá nhân & Ảnh tập thể)
-│   └── face_processor.py   # Bộ xử lý ảnh (Đọc ảnh, chạy YuNet phát hiện, chạy SFace trích vector)
-├── models/
-│   ├── face_detection_yunet_2023mar.onnx     # Mô hình phát hiện YuNet
-│   └── face_recognition_sface_2021dec.onnx   # Mô hình nhận dạng SFace
-├── static/                 # Giao diện Frontend web
-│   ├── app.js              # Logic tương tác điều khiển giao diện (Wizard, Confetti, API calls)
-│   ├── index.html          # Khung xương giao diện ứng dụng kỷ yếu
-│   └── styles.css          # Phong cách thiết kế Dark Glassmorphism cao cấp
-├── README.md               # Tài liệu hướng dẫn sử dụng dự án (Tiếng Anh)
-├── README_VI.md            # Tài liệu hướng dẫn sử dụng dự án (Tiếng Việt)
-└── .gitignore              # Cấu hình bỏ qua các tệp không cần đẩy lên Git
+│   ├── __init__.py
+│   ├── face_processor.py       # Chọn provider GPU/CPU, SCRFD/RetinaFace/YuNet, batch ArcFace/GlintR100
+│   ├── clusterer.py            # Agglomerative, Sparse Chinese Whispers, DBSCAN & auto-tune
+│   ├── face_learning.py        # Lưu trữ ràng buộc must-link / cannot-link theo phạm vi thư mục
+│   ├── exporter.py             # Bộ xuất ảnh an toàn & tách ảnh tập thể
+│   └── history.py              # Lưu lịch sử quét và hoạt động dạng JSON atomic
+├── routers/
+│   ├── __init__.py
+│   ├── scan.py                 # API quét ảnh, system-info, cache và xem ảnh gốc an toàn
+│   ├── clusters.py             # API phân cụm, auto-tune, đổi tên và chuyển mặt hàng loạt
+│   ├── learning.py             # API gợi ý cặp & nhận phản hồi học AI
+│   ├── export.py               # API xuất thư mục kết quả
+│   └── history.py              # API đọc và xoá lịch sử
+├── models/                     # Trọng số ONNX (tự động tải khi quét lần đầu nếu chưa có bản đầy đủ)
+├── static/
+│   ├── index.html
+│   ├── styles.css
+│   └── js/
+│       ├── main.js             # Khởi tạo ứng dụng, sự kiện & phím tắt
+│       ├── state.js            # Trạng thái client & tham chiếu DOM
+│       ├── utils.js            # apiFetch, dialog, toast, escape HTML & focus trap
+│       ├── scan.js             # Theo dõi tiến trình quét, cache & xuất kết quả
+│       ├── grid.js             # Lưới thẻ người, bộ lọc, sắp xếp & trực quan hoá
+│       ├── modal.js            # Modal chi tiết nhóm, chọn nhiều, kéo thả & lightbox
+│       ├── tray.js             # Khay sắp xếp khuôn mặt nổi ở đáy màn hình
+│       ├── wizard.js           # Trình đặt tên tuần tự & hiệu ứng pháo hoa
+│       ├── learn.js            # Hộp thoại Giúp AI học
+│       └── history.js          # Bảng lô quét & dòng thời gian hoạt động
+└── tests/
+    ├── conftest.py
+    ├── test_api.py
+    ├── test_clusterer.py
+    ├── test_exporter.py
+    ├── test_face_learning.py
+    ├── test_face_processor.py
+    └── test_history.py
 ```
 
 ---
 
 ## 🚀 Hướng dẫn cài đặt và khởi chạy nhanh
 
-### 1. Chuẩn bị môi trường
-Yêu cầu hệ điều hành: Windows, macOS hoặc Linux đã cài đặt **Python 3.9 trở lên**.
+### 1. Yêu cầu hệ thống
+- Hệ điều hành Windows, Linux hoặc macOS đã cài **Python 3.9+** (khuyên dùng **Python 3.12**).
+- Các file trọng số mô hình (`det_10g.onnx`, `w600k_r50.onnx`, `glintr100.onnx`...) sẽ được tự động tải về thư mục `models/` ở lần chạy đầu tiên nếu máy chưa có.
 
-### 2. Clone dự án và truy cập thư mục
+### 2. Clone dự án & tạo môi trường ảo
 ```bash
 git clone https://github.com/FeurisPT2/face-sorter.git
 cd face-sorter
-```
-
-### 3. Khởi tạo môi trường ảo (Virtual Environment)
-```bash
-# Tạo môi trường ảo
 python -m venv .venv
 
-# Kích hoạt môi trường ảo
-# Trên Linux/macOS:
+# Trên Linux / macOS:
 source .venv/bin/activate
 # Trên Windows (Command Prompt):
 .venv\Scripts\activate
@@ -94,39 +135,52 @@ source .venv/bin/activate
 .venv\Scripts\Activate.ps1
 ```
 
-### 4. Cài đặt các thư viện phụ thuộc (Dependencies)
+### 3. Cài đặt thư viện phụ thuộc
+
+**Bản tiêu chuẩn (CPU):**
 ```bash
 pip install --upgrade pip
 pip install -r requirements.txt
-# Tuỳ chọn (để đọc ảnh RAW Sony .arw):
-pip install rawpy
 ```
 
-### 5. Khởi chạy ứng dụng
+**Bật tăng tốc GPU (chọn 1 bản phù hợp với card đồ hoạ):**
+- **Windows dùng GPU AMD / Intel / NVIDIA (DirectML — ví dụ RX 6700 XT):**
+  ```powershell
+  pip uninstall -y onnxruntime
+  pip install onnxruntime-directml
+  ```
+- **GPU NVIDIA (CUDA):**
+  ```bash
+  pip uninstall -y onnxruntime
+  pip install onnxruntime-gpu
+  ```
+- **Tuỳ chọn hỗ trợ đọc file RAW Sony `.ARW`:**
+  ```bash
+  pip install rawpy
+  ```
+
+### 4. Khởi chạy ứng dụng
 ```bash
-python -m uvicorn app:app --reload --port 8000
+python -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
-Sau khi chạy, hãy mở trình duyệt web bất kỳ và truy cập địa chỉ: [http://localhost:8000](http://localhost:8000).
+Mở trình duyệt tại [http://127.0.0.1:8000](http://127.0.0.1:8000). Dòng gợi ý dưới thanh trượt số luồng sẽ hiển thị thiết bị đang chạy (`DirectML GPU`, `CUDA GPU` hoặc `CPU`).
+
+### 5. Chạy bộ kiểm thử (Unit & API Tests)
+```bash
+pip install -e ".[dev]"
+pytest -v tests/
+```
 
 ---
 
-## 💡 Hướng dẫn sử dụng ứng dụng
+## 💡 Hướng dẫn sử dụng
 
-1. **Bước 1: Thiết lập thư mục**
-   - Nhập đường dẫn thư mục tuyệt đối chứa toàn bộ ảnh kỷ yếu của bạn vào ô **"Thư mục ảnh gốc"**. (Có thể bấm nút *"Tạo ảnh mẫu thử nghiệm nhanh"* bên dưới để tải tự động một số bức ảnh mẫu của các nhân vật lịch sử nổi tiếng để chạy thử).
-2. **Bước 2: Quét khuôn mặt**
-   - Nhấn nút **"Quét khuôn mặt AI"** và theo dõi tiến trình phân tích ảnh cực kỳ sinh động trên màn hình chính.
-3. **Bước 3: Đặt tên thành viên**
-   - Sau khi quét xong, hãy nhấn **OK** trên hộp thoại đề xuất gom nhóm để khởi động **Interactive Naming Wizard**.
-   - Gõ tên từng người và bấm `Enter` để hoàn thành đặt tên tuần tự siêu tốc.
-   - Bạn cũng có thể kéo thả thủ công các khuôn mặt bị phân loại nhầm giữa các thẻ người ở lưới màn hình chính để ghép nhóm lại.
-4. **Bước 4: Thiết lập Xuất kết quả**
-   - Nhập đường dẫn thư mục bạn muốn lưu ảnh đã phân loại tại ô **"Thư mục xuất"**.
-   - Thiết lập số mặt để nhận diện ảnh tập thể bằng **Ngưỡng ảnh tập thể**.
-   - Tích chọn *"Loại bỏ ảnh tập thể khỏi thư mục riêng của từng người"* nếu cần.
-   - Nhấn **"Xuất thư mục phân loại"** và tận hưởng kết quả sắp xếp hoàn hảo!
+1. **Bước 1: Chọn thư mục ảnh gốc** — Nhập đường dẫn tuyệt đối (hoặc ổ mạng chia sẻ qua LAN/Wi-Fi như `Z:\PTS` trên Windows) vào ô **"Thư mục ảnh gốc"**, hoặc nhấn *"Tạo ảnh mẫu thử nghiệm nhanh"* để chạy thử.
+2. **Bước 2: Chọn mô hình & Quét** — Chọn bộ phát hiện (`SCRFD 10G`), bộ nhận diện (`ArcFace ResNet50` hoặc `Glint360K R100`), ngưỡng độ nét tối thiểu rồi nhấn **"Quét khuôn mặt AI"**.
+3. **Bước 3: Tinh chỉnh & Đặt tên** — Dùng **"Giúp AI học"** để gộp các cặp ranh giới, sau đó chạy **"Đặt tên từng người"** hoặc bấm vào từng thẻ để kéo thả sửa nhanh.
+4. **Bước 4: Xuất kết quả** — Nhập **"Thư mục xuất"**, chỉnh ngưỡng ảnh tập thể và cấu trúc thư mục, rồi bấm **"Xuất thư mục phân loại"**.
 
 ---
 
 ## 📄 Giấy phép (License)
-Dự án được phân phối dưới giấy phép **MIT License**. Bạn hoàn toàn có thể sử dụng, sửa đổi và chia sẻ cho mục đích cá nhân cũng như thương mại.
+Dự án được phân phối theo giấy phép **MIT License**.
