@@ -35,6 +35,8 @@ def scan_directory(request: ScanRequest, state: AppState = Depends(get_state)):
         recognition_model=request.recognition_model,
         clustering_method=request.clustering_method,
         min_sharpness=request.min_sharpness,
+        flip_tta=request.flip_tta,
+        det_size=request.det_size,
     )
     if not started:
         return {"status": "scanning", "message": "Quá trình quét đang diễn ra, vui lòng chờ."}

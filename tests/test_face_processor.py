@@ -178,3 +178,173 @@ def test_extract_embeddings_batch_chunking_and_fallback(tmp_path):
     embs_fb = proc.extract_embeddings_batch(faces[:3], batch_size=3)
     assert len(embs_fb) == 3
     assert all(np.isclose(np.linalg.norm(v), 1.0, atol=1e-5) for v in embs_fb)
+
+
+def test_extract_embeddings_batch_caches_batch_one_fallback(tmp_path):
+    proc = FaceProcessor(models_dir=tmp_path, recognition_model="arcface_r50")
+
+    class FakeInput:
+        shape = ["None", 3, 112, 112]
+
+    class FailOnceBatchSession:
+        def __init__(self):
+            self.attempted_batches = []
+
+        def get_inputs(self):
+            return [FakeInput()]
+
+        def run(self, output_names, feed):
+            arr = next(iter(feed.values()))
+            self.attempted_batches.append(arr.shape[0])
+            if arr.shape[0] > 1:
+                raise RuntimeError("DirectML BN batch>1 unsupported")
+            return [np.ones((1, 8), dtype=np.float32)]
+
+    sess = FailOnceBatchSession()
+    proc.recognizer_session = sess
+    proc.rec_input_name = "input.1"
+    proc.rec_output_name = "683"
+
+    faces = [np.zeros((112, 112, 3), dtype=np.uint8) for _ in range(3)]
+    proc.extract_embeddings_batch(faces, batch_size=3)
+    assert proc._rec_supports_batch is False
+    # First call tried batch=3 once, then fell back to 3x batch=1
+    assert sess.attempted_batches == [3, 1, 1, 1]
+
+    sess.attempted_batches.clear()
+    proc.extract_embeddings_batch(faces[:2], batch_size=8)
+    # Second call must skip batch>1 completely and go straight to batch=1
+    assert sess.attempted_batches == [1, 1]
+
+
+def test_extract_embeddings_batch_flip_tta_averages_and_normalizes(tmp_path):
+    proc = FaceProcessor(models_dir=tmp_path, recognition_model="arcface_r50", flip_tta=True)
+
+    class FakeInput:
+        shape = ["None", 3, 112, 112]
+
+    class AsymmetricFeatureSession:
+        def get_inputs(self):
+            return [FakeInput()]
+
+        def run(self, output_names, feed):
+            arr = next(iter(feed.values()))
+            out = np.zeros((arr.shape[0], 4), dtype=np.float32)
+            # Left half brightness in channel 0 distinguishes original vs flipped
+            for i in range(arr.shape[0]):
+                left_mean = float(np.mean(arr[i, 0, :, :56]))
+                if left_mean > 0:
+                    out[i] = [1.0, 0.0, 0.0, 0.0]
+                else:
+                    out[i] = [0.0, 1.0, 0.0, 0.0]
+            return [out]
+
+    proc.recognizer_session = AsymmetricFeatureSession()
+    proc.rec_input_name = "input.1"
+    proc.rec_output_name = "683"
+
+    face = np.zeros((112, 112, 3), dtype=np.uint8)
+    face[:, :56, :] = 255  # left half bright -> positive after (x - 127.5) / 127.5
+
+    embs = proc.extract_embeddings_batch([face], batch_size=4)
+    assert len(embs) == 1
+    expected = np.array([1.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    expected /= np.linalg.norm(expected)
+    assert np.allclose(embs[0], expected, atol=1e-5)
+
+
+def test_scrfd_fixed_square_padding_preserves_coordinates(tmp_path):
+    proc = FaceProcessor(models_dir=tmp_path, detection_model="scrfd")
+    observed_shapes = []
+
+    class MockSquareSession:
+        def run(self, out_names, feed):
+            arr = next(iter(feed.values()))
+            observed_shapes.append(arr.shape)
+            # 128x128 -> strides 8 (2*16*16=512), 16 (2*8*8=128), 32 (2*4*4=32)
+            s8 = np.zeros((1, 512, 1), dtype=np.float32)
+            s16 = np.zeros((1, 128, 1), dtype=np.float32)
+            s32 = np.zeros((1, 32, 1), dtype=np.float32)
+            # Stride 16 on 128x128 grid (8 cols x 8 rows, 2 anchors):
+            # idx 18 -> cell (row=1, col=1) -> center (16, 16)
+            s16[0, 18, 0] = 0.9
+
+            b8 = np.zeros((1, 512, 4), dtype=np.float32)
+            b16 = np.zeros((1, 128, 4), dtype=np.float32)
+            b32 = np.zeros((1, 32, 4), dtype=np.float32)
+            b16[0, 18] = [0.5, 0.5, 1.0, 1.0]  # [8, 8, 32, 32] in resized space
+
+            k8 = np.zeros((1, 512, 10), dtype=np.float32)
+            k16 = np.zeros((1, 128, 10), dtype=np.float32)
+            k32 = np.zeros((1, 32, 10), dtype=np.float32)
+            return [s8, s16, s32, b8, b16, b32, k8, k16, k32]
+
+    proc.detector_session = MockSquareSession()
+    proc.det_input_name = "input.1"
+    proc.det_output_names = [f"o{i}" for i in range(9)]
+
+    non_square_img = np.zeros((48, 64, 3), dtype=np.uint8)
+    faces = proc._detect_faces_scrfd(
+        non_square_img, scale_x=0.5, scale_y=0.5, score_thresh=0.50, fixed_square_dim=128
+    )
+    assert observed_shapes == [(1, 3, 128, 128)]
+    assert len(faces) == 1
+    assert np.allclose(faces[0][0:4], [16.0, 16.0, 48.0, 48.0])
+
+
+def test_prepare_image_for_scan_produces_enhanced_image(tmp_path):
+    import cv2
+
+    img_path = tmp_path / "sample.jpg"
+    sample = np.full((1000, 2000, 3), 120, dtype=np.uint8)
+    cv2.imwrite(str(img_path), sample)
+
+    img, enhanced, eff_dim = FaceProcessor.prepare_image_for_scan(
+        img_path, detection_model="scrfd", det_size=640, use_fixed_square=True
+    )
+    assert img is not None and img.shape == (1000, 2000, 3)
+    assert enhanced is not None and max(enhanced.shape[:2]) == 640
+    assert eff_dim == 640
+
+
+def test_ensemble_r100_r50_concatenates_weighted_normalized_embeddings(tmp_path):
+    proc = FaceProcessor(
+        models_dir=tmp_path, recognition_model="ensemble_r100_r50", flip_tta=False
+    )
+
+    class FakeInput:
+        shape = ["None", 3, 112, 112]
+
+    class ConstSession:
+        def __init__(self, vec):
+            self.vec = np.asarray(vec, dtype=np.float32)
+
+        def get_inputs(self):
+            return [FakeInput()]
+
+        def run(self, out_names, feed):
+            arr = next(iter(feed.values()))
+            return [np.tile(self.vec, (arr.shape[0], 1))]
+
+    # Primary (512-D) -> unit e0; Secondary (512-D) -> unit e1
+    v1 = np.zeros(512, dtype=np.float32)
+    v1[0] = 3.0
+    v2 = np.zeros(512, dtype=np.float32)
+    v2[1] = 4.0
+
+    proc.recognizer_session = ConstSession(v1)
+    proc.rec_input_name = "in1"
+    proc.rec_output_name = "out1"
+    proc.secondary_recognizer_session = ConstSession(v2)
+    proc.secondary_rec_input_name = "in2"
+    proc.secondary_rec_output_name = "out2"
+
+    faces = [np.zeros((112, 112, 3), dtype=np.uint8) for _ in range(2)]
+    embs = proc.extract_embeddings_batch(faces, batch_size=2, flip_tta=True)
+    assert len(embs) == 2
+    for vec in embs:
+        arr = np.asarray(vec, dtype=np.float32)
+        assert arr.shape == (1024,)
+        assert np.isclose(np.linalg.norm(arr), 1.0, atol=1e-5)
+        assert np.isclose(arr[0], np.sqrt(0.60), atol=1e-4)
+        assert np.isclose(arr[513], np.sqrt(0.40), atol=1e-4)

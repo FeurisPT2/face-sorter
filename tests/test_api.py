@@ -229,6 +229,28 @@ def test_cluster_and_autotune_support_new_methods_and_validation(isolated_app):
         ).status_code
         == 422
     )
+    assert (
+        client.post(
+            "/api/scan",
+            json={
+                "source_dir": str(src),
+                "det_size": 999,
+            },
+        ).status_code
+        == 422
+    )
+    from schemas import ScanRequest
+
+    req = ScanRequest(
+        source_dir=str(src),
+        det_size=1600,
+        flip_tta=True,
+        recognition_model="ensemble_r100_r50",
+        clustering_method="rerank",
+    )
+    assert req.det_size == 1600 and req.flip_tta is True
+    assert req.recognition_model == "ensemble_r100_r50"
+    assert req.clustering_method == "rerank"
 
 
 def test_system_info_reports_ort_provider_fields(isolated_app):
@@ -241,3 +263,92 @@ def test_system_info_reports_ort_provider_fields(isolated_app):
     assert isinstance(data["device_label"], str) and data["device_label"]
     assert isinstance(data["is_gpu"], bool)
     assert isinstance(data["available_providers"], list)
+
+
+def test_cluster_and_autotune_support_target_people_and_singleton_bucket(isolated_app):
+    client, app_state, tmp_path = isolated_app
+    _seed_scan_state(app_state, tmp_path)
+
+    # Add two orthogonal singleton faces so group_unidentified=True puts them into 1 bucket
+    with app_state.lock:
+        for idx, seed in enumerate((701, 702), start=1):
+            extra = {
+                "id": f"f_noise_{idx}",
+                "original_image": app_state.scan_results[0]["original_image"],
+                "original_image_name": "alice.jpg",
+                "crop_image": f"/static/cache/f_noise_{idx}.jpg",
+                "bbox": [5, 5, 10, 10],
+                "score": 0.9,
+                "embedding": make_unit_vec(seed),
+            }
+            app_state.scan_results.append(extra)
+            app_state.face_index[extra["id"]] = extra
+
+    r_cluster = client.get(
+        "/api/cluster",
+        params={"eps": 0.35, "target_people": 2, "group_unidentified": True},
+    )
+    assert r_cluster.status_code == 200
+    groups = r_cluster.json()
+    cids = [g["cluster_id"] for g in groups]
+    assert "person_unidentified" in cids
+    assert len(groups) == 3
+    bucket = next(g for g in groups if g["cluster_id"] == "person_unidentified")
+    assert len(bucket["faces"]) == 2
+
+    r_tune = client.post(
+        "/api/auto-tune",
+        json={"method": "agglomerative", "target_people": 2, "group_unidentified": True},
+    )
+    assert r_tune.status_code == 200
+    tune_data = r_tune.json()
+    assert tune_data["main_groups"] == 2
+    assert tune_data["total_groups"] == 3
+
+
+def test_rerank_and_assign_unidentified_api(isolated_app):
+    client, app_state, tmp_path = isolated_app
+    _seed_scan_state(app_state, tmp_path)
+
+    # Rename Alice and Bob so named-mode multi-view assignment triggers
+    groups = client.get("/api/cluster", params={"method": "rerank", "group_unidentified": True}).json()
+    alice_cid = next(g["cluster_id"] for g in groups if any(f["id"] == "f_a1" for f in g["faces"]))
+    bob_cid = next(g["cluster_id"] for g in groups if any(f["id"] == "f_b1" for f in g["faces"]))
+    assert client.post("/api/rename", json={"cluster_id": alice_cid, "new_name": "Alice"}).status_code == 200
+    assert client.post("/api/rename", json={"cluster_id": bob_cid, "new_name": "Bob"}).status_code == 200
+
+    # Add a borderline Alice face (sim ~0.54) and a true noise face into scan_results
+    va = np.array(make_unit_vec(1), dtype=np.float64)
+    rng = np.random.default_rng(77)
+    ortho = rng.normal(size=va.shape[0])
+    ortho -= np.dot(ortho, va) * va
+    ortho /= np.linalg.norm(ortho)
+    angled_a = 0.54 * va + np.sqrt(1.0 - 0.54**2) * ortho
+    angled_a /= np.linalg.norm(angled_a)
+
+    with app_state.lock:
+        for fid, emb in [("f_a_angled", angled_a.tolist()), ("f_noise", make_unit_vec(951))]:
+            extra = {
+                "id": fid,
+                "original_image": app_state.scan_results[0]["original_image"],
+                "original_image_name": "alice.jpg",
+                "crop_image": f"/static/cache/{fid}.jpg",
+                "bbox": [5, 5, 10, 10],
+                "score": 0.9,
+                "embedding": emb,
+            }
+            app_state.scan_results.append(extra)
+            app_state.face_index[fid] = extra
+
+    r_cl = client.get("/api/cluster", params={"eps": 0.15, "method": "rerank", "group_unidentified": True})
+    assert r_cl.status_code == 200
+    pre_unid = next(g for g in r_cl.json() if g["cluster_id"] == "person_unidentified")
+    assert {f["id"] for f in pre_unid["faces"]} == {"f_a_angled", "f_noise"}
+
+    r_assign = client.post("/api/assign-unidentified", json={})
+    assert r_assign.status_code == 200
+    payload = r_assign.json()
+    assert payload["assigned_count"] == 1
+    assert payload["remaining_unidentified"] == 1
+    alice_after = next(g for g in payload["groups"] if g["person_name"] == "Alice")
+    assert "f_a_angled" in {f["id"] for f in alice_after["faces"]}

@@ -55,6 +55,12 @@ export function startScanning() {
     const minSharpness = elements.sharpnessSlider
         ? parseFloat(elements.sharpnessSlider.value)
         : state.minSharpness;
+    const detSize = elements.detSizeSelect
+        ? parseInt(elements.detSizeSelect.value, 10)
+        : state.detSize;
+    const flipTta = elements.flipTtaCheckbox
+        ? Boolean(elements.flipTtaCheckbox.checked)
+        : Boolean(state.flipTta);
 
     apiFetch('/api/scan', {
         method: 'POST',
@@ -66,6 +72,8 @@ export function startScanning() {
             recognition_model: recModel,
             clustering_method: clusteringMethod,
             min_sharpness: minSharpness,
+            det_size: detSize,
+            flip_tta: flipTta,
         }),
     })
         .then(() => {

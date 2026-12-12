@@ -25,6 +25,7 @@ MODEL_CLUSTERING_PROFILES = {
         "suspicious_floor": 0.52,
         "suggest_min": 0.46,
         "suggest_max": 0.72,
+        "target_merge_max_eps": 0.56,
     },
     "glintr100": {
         "default_eps": 0.44,
@@ -33,6 +34,7 @@ MODEL_CLUSTERING_PROFILES = {
         "suspicious_floor": 0.50,
         "suggest_min": 0.44,
         "suggest_max": 0.72,
+        "target_merge_max_eps": 0.58,
     },
     "arcface_r100": {
         "default_eps": 0.44,
@@ -41,6 +43,16 @@ MODEL_CLUSTERING_PROFILES = {
         "suspicious_floor": 0.50,
         "suggest_min": 0.44,
         "suggest_max": 0.72,
+        "target_merge_max_eps": 0.58,
+    },
+    "ensemble_r100_r50": {
+        "default_eps": 0.43,
+        "min_eps": 0.27,
+        "max_eps": 0.59,
+        "suspicious_floor": 0.51,
+        "suggest_min": 0.45,
+        "suggest_max": 0.72,
+        "target_merge_max_eps": 0.57,
     },
     "sface": {
         "default_eps": 0.58,
@@ -49,6 +61,7 @@ MODEL_CLUSTERING_PROFILES = {
         "suspicious_floor": 0.36,
         "suggest_min": 0.30,
         "suggest_max": 0.60,
+        "target_merge_max_eps": 0.70,
     },
 }
 
@@ -215,12 +228,82 @@ class FaceClusterer:
         return FaceClusterer._normalize_labels(labels, min_samples=min_samples)
 
     @staticmethod
+    def _compute_rerank_distance(
+        X,
+        k1: int = 20,
+        k2: int = 6,
+        lambda_value: float = 0.55,
+    ) -> np.ndarray:
+        """
+        Compute k-reciprocal re-ranked pairwise distance matrix (Zhong et al.)
+        blending generalized Jaccard neighbor overlap with original cosine distance.
+        """
+        n = len(X)
+        X32 = np.asarray(X, dtype=np.float32)
+        orig_dist = np.clip(1.0 - (X32 @ X32.T), 0.0, 2.0).astype(np.float32)
+        np.fill_diagonal(orig_dist, 0.0)
+        if n < 6:
+            return orig_dist
+
+        k1_eff = min(int(k1), max(3, n // 4), n - 1)
+        k2_eff = min(int(k2), max(2, k1_eff // 2), n - 1)
+        half_k1 = max(2, int(round(k1_eff / 2.0)))
+
+        initial_rank = np.argsort(orig_dist, axis=1)
+        top_k1_sets = [set(initial_rank[idx, : k1_eff + 1].tolist()) for idx in range(n)]
+        top_half_sets = [set(initial_rank[idx, : half_k1 + 1].tolist()) for idx in range(n)]
+
+        V = np.zeros((n, n), dtype=np.float32)
+        for i in range(n):
+            forward_i = top_k1_sets[i]
+            k_reciprocal_i = [c for c in initial_rank[i, : k1_eff + 1].tolist() if i in top_k1_sets[c]]
+            k_rec_set = set(k_reciprocal_i)
+            expansion = set(k_rec_set)
+
+            for cand in k_reciprocal_i:
+                cand_rec = [c for c in top_half_sets[cand] if cand in top_half_sets[c]]
+                if cand_rec and len(k_rec_set.intersection(cand_rec)) > (2.0 / 3.0) * len(cand_rec):
+                    expansion.update(cand_rec)
+
+            exp_idx = np.fromiter(expansion, dtype=np.int32)
+            weights = np.exp(-orig_dist[i, exp_idx]).astype(np.float32)
+            w_sum = float(np.sum(weights))
+            if w_sum > 0.0:
+                V[i, exp_idx] = weights / w_sum
+
+        V_qe = np.zeros_like(V)
+        for i in range(n):
+            qe_row = np.mean(V[initial_rank[i, :k2_eff]], axis=0)
+            q_sum = float(np.sum(qe_row))
+            if q_sum > 0.0:
+                V_qe[i] = qe_row / q_sum
+
+        nz_rows = [np.where(V_qe[:, j] > 0.0)[0] for j in range(n)]
+        jaccard_dist = np.ones((n, n), dtype=np.float32)
+        for i in range(n):
+            nz_cols = np.where(V_qe[i] > 0.0)[0]
+            if nz_cols.size == 0:
+                continue
+            temp_min = np.zeros(n, dtype=np.float32)
+            for j in nz_cols:
+                rows = nz_rows[j]
+                temp_min[rows] += np.minimum(V_qe[i, j], V_qe[rows, j])
+            jaccard_dist[i] = 1.0 - temp_min / np.maximum(2.0 - temp_min, 1e-6)
+
+        jaccard_dist = 0.5 * (jaccard_dist + jaccard_dist.T)
+        final_dist = (1.0 - float(lambda_value)) * jaccard_dist + float(lambda_value) * orig_dist
+        final_dist = np.clip(final_dist, 0.0, 2.0).astype(np.float32)
+        np.fill_diagonal(final_dist, 0.0)
+        return final_dist
+
+    @staticmethod
     def _fit_clusters(
         X,
         eps: float,
         min_samples: int = 2,
         metric: str = "cosine",
         method: str = DEFAULT_METHOD,
+        precomputed_dist: np.ndarray | None = None,
     ) -> np.ndarray:
         n = len(X)
         if n == 0:
@@ -232,18 +315,34 @@ class FaceClusterer:
         if method == "chinese_whispers":
             return FaceClusterer._fit_chinese_whispers(X, eps, min_samples=min_samples)
 
-        # Default: Agglomerative Clustering with average cosine linkage (prevents chaining)
         if n < 2:
             return np.full(n, -1, dtype=int)
 
         if n > LARGE_N_AGGLOMERATIVE_LIMIT:
             logger.info(
-                "Large dataset (%d faces > %d); switching agglomerative to OOM-safe sparse Chinese Whispers.",
+                "Large dataset (%d faces > %d); switching %s to OOM-safe sparse Chinese Whispers.",
                 n,
                 LARGE_N_AGGLOMERATIVE_LIMIT,
+                method,
             )
             return FaceClusterer._fit_chinese_whispers(X, eps, min_samples=min_samples)
 
+        if method == "rerank" and n >= 6:
+            dist_mat = (
+                precomputed_dist
+                if precomputed_dist is not None
+                else FaceClusterer._compute_rerank_distance(X)
+            )
+            agg = AgglomerativeClustering(
+                n_clusters=None,
+                metric="precomputed",
+                linkage="average",
+                distance_threshold=float(eps),
+            )
+            raw_labels = agg.fit_predict(dist_mat)
+            return FaceClusterer._normalize_labels(raw_labels, min_samples=min_samples)
+
+        # Default: Agglomerative Clustering with average cosine linkage (prevents chaining)
         agg = AgglomerativeClustering(
             n_clusters=None,
             metric=metric,
@@ -252,6 +351,183 @@ class FaceClusterer:
         )
         raw_labels = agg.fit_predict(X)
         return FaceClusterer._normalize_labels(raw_labels, min_samples=min_samples)
+
+    @staticmethod
+    def _merge_similar_clusters(
+        X,
+        labels: np.ndarray,
+        merge_dist_threshold: float,
+        target_people: int | None = None,
+        target_max_dist: float | None = None,
+    ) -> np.ndarray:
+        """
+        Merge split sub-clusters using L2-normalized centroid cosine distance,
+        counteracting unit-sphere shrinkage in average-linkage clustering.
+        When target_people is set, continue merging closest cluster pairs above
+        target_people up to target_max_dist so distinct people are never forced together.
+        """
+        valid_cids = sorted({int(lbl) for lbl in labels if int(lbl) != -1})
+        k = len(valid_cids)
+        if k <= 1:
+            return labels
+
+        cid_to_members: list[list[int]] = [
+            np.where(labels == cid)[0].tolist() for cid in valid_cids
+        ]
+        dim = X.shape[1]
+        sums = np.zeros((k, dim), dtype=np.float64)
+        centroids = np.zeros((k, dim), dtype=np.float64)
+        for i, idxs in enumerate(cid_to_members):
+            s = np.sum(X[idxs], axis=0, dtype=np.float64)
+            sums[i] = s
+            norm = float(np.linalg.norm(s))
+            centroids[i] = s / norm if norm > 0 else s
+
+        S = np.clip(centroids @ centroids.T, -1.0, 1.0)
+        np.fill_diagonal(S, -2.0)
+        active = np.ones(k, dtype=bool)
+        active_count = k
+
+        effective_target_cap = max(
+            float(merge_dist_threshold),
+            float(target_max_dist if target_max_dist is not None else merge_dist_threshold),
+        )
+
+        while active_count > 1:
+            flat_idx = int(np.argmax(S))
+            a, b = divmod(flat_idx, k)
+            best_sim = float(S[a, b])
+            if best_sim <= -1.5:
+                break
+            dist = 1.0 - best_sim
+            allow_standard = dist <= float(merge_dist_threshold)
+            allow_target = (
+                target_people is not None
+                and target_people >= 1
+                and active_count > target_people
+                and dist <= effective_target_cap
+            )
+            if not (allow_standard or allow_target):
+                break
+
+            if len(cid_to_members[a]) < len(cid_to_members[b]):
+                a, b = b, a
+
+            cid_to_members[a].extend(cid_to_members[b])
+            cid_to_members[b] = []
+            sums[a] = sums[a] + sums[b]
+            norm = float(np.linalg.norm(sums[a]))
+            centroids[a] = sums[a] / norm if norm > 0 else sums[a]
+
+            active[b] = False
+            active_count -= 1
+            S[b, :] = -2.0
+            S[:, b] = -2.0
+
+            new_sims = np.clip(centroids @ centroids[a], -1.0, 1.0)
+            new_sims[~active] = -2.0
+            new_sims[a] = -2.0
+            S[a, :] = new_sims
+            S[:, a] = new_sims
+
+        out = np.full(len(labels), -1, dtype=int)
+        for slot_id, members in enumerate(cid_to_members):
+            if active[slot_id]:
+                for idx in members:
+                    out[idx] = slot_id
+        return out
+
+    @staticmethod
+    def _assign_borderline_noise(
+        X,
+        labels: np.ndarray,
+        max_dist: float,
+        min_margin: float = 0.05,
+    ) -> np.ndarray:
+        """
+        Rescue singleton/noise faces (-1) that are within max_dist of a normalized
+        cluster centroid and unambiguously closer than the runner-up cluster.
+        """
+        noise_idxs = np.where(labels == -1)[0]
+        cids = sorted({int(lbl) for lbl in labels if int(lbl) != -1})
+        if len(noise_idxs) == 0 or len(cids) == 0:
+            return labels
+
+        centroids = np.zeros((len(cids), X.shape[1]), dtype=np.float64)
+        for i, cid in enumerate(cids):
+            idxs = np.where(labels == cid)[0]
+            mean_vec = np.mean(X[idxs], axis=0, dtype=np.float64)
+            norm = float(np.linalg.norm(mean_vec))
+            centroids[i] = mean_vec / norm if norm > 0 else mean_vec
+
+        sims = np.clip(X[noise_idxs].astype(np.float64) @ centroids.T, -1.0, 1.0)
+        out = labels.copy()
+        num_clusters = len(cids)
+        for row_idx, sample_idx in enumerate(noise_idxs):
+            row = sims[row_idx]
+            k1 = int(np.argmax(row))
+            s1 = float(row[k1])
+            if num_clusters == 1:
+                s2 = -1.0
+            else:
+                # Find runner-up similarity without mutating row
+                part = np.partition(row, -2)
+                s2 = float(part[-2])
+            if (1.0 - s1) <= float(max_dist) and (s1 - s2) >= float(min_margin):
+                out[sample_idx] = cids[k1]
+        return out
+
+    @staticmethod
+    def _postprocess_labels(
+        X,
+        labels: np.ndarray,
+        eps: float,
+        min_samples: int = 2,
+        target_people: int | None = None,
+        target_max_dist: float | None = None,
+    ) -> np.ndarray:
+        merged = FaceClusterer._merge_similar_clusters(
+            X,
+            labels,
+            merge_dist_threshold=float(eps),
+            target_people=target_people,
+            target_max_dist=target_max_dist,
+        )
+        rescued = FaceClusterer._assign_borderline_noise(
+            X,
+            merged,
+            max_dist=float(eps),
+            min_margin=0.05,
+        )
+        return FaceClusterer._normalize_labels(rescued, min_samples=min_samples)
+
+    @staticmethod
+    def _fit_and_consolidate(
+        X,
+        eps: float,
+        min_samples: int = 2,
+        metric: str = "cosine",
+        method: str = DEFAULT_METHOD,
+        target_people: int | None = None,
+        target_max_dist: float | None = None,
+        precomputed_dist: np.ndarray | None = None,
+    ) -> np.ndarray:
+        raw_labels = FaceClusterer._fit_clusters(
+            X,
+            eps,
+            min_samples=min_samples,
+            metric=metric,
+            method=method,
+            precomputed_dist=precomputed_dist,
+        )
+        return FaceClusterer._postprocess_labels(
+            X,
+            raw_labels,
+            eps=eps,
+            min_samples=min_samples,
+            target_people=target_people,
+            target_max_dist=target_max_dist,
+        )
 
     @staticmethod
     def _knee_eps_from_kdist(k_distances):
@@ -331,6 +607,7 @@ class FaceClusterer:
         labels,
         min_samples=2,
         suspicious_floor=SUSPICIOUS_SIM_FLOOR,
+        target_people: int | None = None,
     ):
         """
         Face Clustering Quality Score v2 for face embeddings.
@@ -402,6 +679,10 @@ class FaceClusterer:
             + 0.08 * f_silhouette
         )
         score = base * (1.0 - 0.35 * noise_excess) * (1.0 - 0.20 * f_fragment)
+        if target_people is not None and target_people >= 1:
+            diff_ratio = abs(total_multi_clusters - target_people) / max(target_people, 1)
+            target_penalty = min(0.70, 0.55 * diff_ratio)
+            score = score * (1.0 - target_penalty)
 
         debug = {
             "coverage": round(f_coverage, 4),
@@ -424,10 +705,12 @@ class FaceClusterer:
         metric="cosine",
         method=DEFAULT_METHOD,
         recognition_model="arcface_r50",
+        target_people: int | None = None,
+        group_unidentified: bool = False,
     ):
         """
         Clusters faces from L2-normalized embeddings using Agglomerative Average Linkage,
-        Chinese Whispers, or DBSCAN with cosine distance.
+        Chinese Whispers, or DBSCAN with cosine distance, followed by centroid consolidation.
         """
         if not faces_metadata:
             return [], {}
@@ -437,8 +720,14 @@ class FaceClusterer:
         suspicious_floor = profile["suspicious_floor"]
 
         X = FaceClusterer._prepare_embeddings(faces_metadata)
-        labels = FaceClusterer._fit_clusters(
-            X, resolved_eps, min_samples=min_samples, metric=metric, method=method
+        labels = FaceClusterer._fit_and_consolidate(
+            X,
+            resolved_eps,
+            min_samples=min_samples,
+            metric=metric,
+            method=method,
+            target_people=target_people,
+            target_max_dist=profile["target_merge_max_eps"],
         )
         cluster_means = FaceClusterer._cluster_means(X, labels)
 
@@ -473,9 +762,13 @@ class FaceClusterer:
                 del face_copy["embedding"]
 
             if label == -1:
-                cluster_id = f"person_unidentified_{next_noise_id}"
-                person_name = f"Người chưa biết {next_noise_id}"
-                next_noise_id += 1
+                if group_unidentified:
+                    cluster_id = "person_unidentified"
+                    person_name = "Chưa xác định (ảnh lẻ)"
+                else:
+                    cluster_id = f"person_unidentified_{next_noise_id}"
+                    person_name = f"Người chưa biết {next_noise_id}"
+                    next_noise_id += 1
             else:
                 cluster_id = f"person_group_{label}"
                 person_name = f"Nhóm người {label + 1}"
@@ -493,7 +786,8 @@ class FaceClusterer:
             clustered_groups[cluster_id]["faces"].append(face_copy)
 
         sorted_groups = sorted(
-            clustered_groups.values(), key=lambda g: len(g["faces"]), reverse=True
+            clustered_groups.values(),
+            key=lambda g: (g["cluster_id"] == "person_unidentified", -len(g["faces"])),
         )
         sorted_groups_dict = {g["cluster_id"]: g for g in sorted_groups}
         return updated_faces, sorted_groups_dict
@@ -506,6 +800,7 @@ class FaceClusterer:
         eps_offset=0.0,
         method=DEFAULT_METHOD,
         recognition_model="arcface_r50",
+        target_people: int | None = None,
     ):
         """
         Two-stage search for optimal clustering eps calibrated to recognition_model and method.
@@ -514,6 +809,8 @@ class FaceClusterer:
         default_eps = profile["default_eps"]
         min_eps = profile["min_eps"]
         max_eps = profile["max_eps"]
+        target_max_eps = profile["target_merge_max_eps"]
+        search_max_eps = max(max_eps, target_max_eps) if target_people is not None else max_eps
         suspicious_floor = profile["suspicious_floor"]
 
         if not faces_metadata or len(faces_metadata) < 2:
@@ -531,20 +828,35 @@ class FaceClusterer:
             X_tune,
             min_samples=min_samples,
             min_eps=min_eps,
-            max_eps=max_eps,
+            max_eps=search_max_eps,
             default_eps=default_eps,
         )
 
         best_eps = default_eps
         best_score = -1.0
         best_debug = {}
+        precomputed_dist = (
+            FaceClusterer._compute_rerank_distance(X_tune)
+            if method == "rerank" and 6 <= len(X_tune) <= LARGE_N_AGGLOMERATIVE_LIMIT
+            else None
+        )
 
         for eps in coarse_candidates:
-            labels = FaceClusterer._fit_clusters(
-                X_tune, eps, min_samples=min_samples, method=method
+            labels = FaceClusterer._fit_and_consolidate(
+                X_tune,
+                eps,
+                min_samples=min_samples,
+                method=method,
+                target_people=target_people,
+                target_max_dist=target_max_eps,
+                precomputed_dist=precomputed_dist,
             )
             score, debug = FaceClusterer._score_clustering(
-                X_tune, labels, min_samples=min_samples, suspicious_floor=suspicious_floor
+                X_tune,
+                labels,
+                min_samples=min_samples,
+                suspicious_floor=suspicious_floor,
+                target_people=target_people,
             )
             if verbose:
                 logger.info(
@@ -563,15 +875,25 @@ class FaceClusterer:
                 best_debug = debug
 
         for eps in FaceClusterer._refine_eps_candidates(
-            best_eps, min_eps=min_eps, max_eps=max_eps
+            best_eps, min_eps=min_eps, max_eps=search_max_eps
         ):
             if eps in coarse_candidates:
                 continue
-            labels = FaceClusterer._fit_clusters(
-                X_tune, eps, min_samples=min_samples, method=method
+            labels = FaceClusterer._fit_and_consolidate(
+                X_tune,
+                eps,
+                min_samples=min_samples,
+                method=method,
+                target_people=target_people,
+                target_max_dist=target_max_eps,
+                precomputed_dist=precomputed_dist,
             )
             score, debug = FaceClusterer._score_clustering(
-                X_tune, labels, min_samples=min_samples, suspicious_floor=suspicious_floor
+                X_tune,
+                labels,
+                min_samples=min_samples,
+                suspicious_floor=suspicious_floor,
+                target_people=target_people,
             )
             if verbose:
                 logger.info("[Auto-Tune:fine:%s] eps=%.3f score=%.4f", method, eps, score)
@@ -581,7 +903,7 @@ class FaceClusterer:
                 best_debug = debug
 
         if eps_offset:
-            best_eps = float(np.clip(best_eps + eps_offset, min_eps, max_eps))
+            best_eps = float(np.clip(best_eps + eps_offset, min_eps, search_max_eps))
         if verbose:
             logger.info(
                 "[Auto-Tune] Done. method=%s model=%s eps=%.3f score=%.4f offset=%.3f details=%s",
@@ -593,3 +915,147 @@ class FaceClusterer:
                 best_debug,
             )
         return float(best_eps)
+
+    @staticmethod
+    def _is_default_group_name(name: str) -> bool:
+        return not name or name.startswith(("Nhóm người", "Người chưa", "Chưa xác định"))
+
+    @staticmethod
+    def assign_unidentified_multiview(
+        faces_metadata,
+        clustered_groups: dict,
+        recognition_model: str = "arcface_r50",
+        min_similarity: float | None = None,
+        min_margin: float = 0.04,
+        named_only: bool | None = None,
+    ) -> dict:
+        """
+        Semi-supervised multi-view re-assignment of unidentified faces to named groups
+        (or anchor groups with >= 3 faces) using 0.65 * centroid_sim + 0.35 * top3_mean_sim.
+        """
+        profile = FaceClusterer.get_model_profile(recognition_model)
+        sim_thresh = (
+            float(min_similarity)
+            if min_similarity is not None
+            else max(0.36, float(profile["suspicious_floor"]) - 0.03)
+        )
+
+        emb_map: dict[str, np.ndarray] = {}
+        for face in faces_metadata:
+            emb = face.get("embedding")
+            if not emb:
+                continue
+            vec = np.asarray(emb, dtype=np.float32)
+            norm = float(np.linalg.norm(vec))
+            if norm > 0.0:
+                emb_map[face["id"]] = vec / norm
+
+        unid_faces: list[str] = []
+        non_unid_groups: list[dict] = []
+        for grp in clustered_groups.values():
+            cid = grp.get("cluster_id", "")
+            if cid == "person_unidentified" or cid.startswith("person_unidentified_"):
+                for f in grp.get("faces", []):
+                    if f["id"] in emb_map:
+                        unid_faces.append(f["id"])
+            else:
+                non_unid_groups.append(grp)
+
+        named_groups = [
+            grp
+            for grp in non_unid_groups
+            if not FaceClusterer._is_default_group_name(str(grp.get("person_name", "")).strip())
+        ]
+
+        if named_only is True:
+            mode = "named"
+            targets = named_groups
+        elif named_only is False:
+            mode = "anchors"
+            targets = [grp for grp in non_unid_groups if len(grp.get("faces", [])) >= 3]
+        else:
+            if len(named_groups) >= 2:
+                mode = "named"
+                targets = named_groups
+            else:
+                mode = "anchors"
+                targets = [grp for grp in non_unid_groups if len(grp.get("faces", [])) >= 3]
+
+        if not unid_faces or not targets:
+            return {
+                "assignments": {},
+                "mode": mode,
+                "target_groups_count": len(targets),
+                "total_unidentified": len(unid_faces),
+            }
+
+        target_entries = []
+        for grp in targets:
+            vecs = [emb_map[f["id"]] for f in grp.get("faces", []) if f["id"] in emb_map]
+            if not vecs:
+                continue
+            mat = np.stack(vecs, axis=0).astype(np.float32)
+            centroid = np.mean(mat, axis=0)
+            c_norm = float(np.linalg.norm(centroid))
+            if c_norm > 0.0:
+                centroid = centroid / c_norm
+            target_entries.append(
+                {
+                    "cluster_id": grp["cluster_id"],
+                    "person_name": grp.get("person_name", ""),
+                    "mat": mat,
+                    "centroid": centroid,
+                }
+            )
+
+        if not target_entries:
+            return {
+                "assignments": {},
+                "mode": mode,
+                "target_groups_count": 0,
+                "total_unidentified": len(unid_faces),
+            }
+
+        assignments: dict[str, dict] = {}
+        num_targets = len(target_entries)
+        for fid in unid_faces:
+            x = emb_map[fid]
+            best_score = -1.0
+            second_score = -1.0
+            best_target = None
+
+            for entry in target_entries:
+                if entry["centroid"].shape != x.shape:
+                    continue
+                c_sim = float(np.dot(x, entry["centroid"]))
+                face_sims = entry["mat"] @ x
+                top_k = min(3, len(face_sims))
+                if top_k < len(face_sims):
+                    top_mean = float(np.mean(np.partition(face_sims, -top_k)[-top_k:]))
+                else:
+                    top_mean = float(np.mean(face_sims))
+                score = 0.65 * c_sim + 0.35 * top_mean
+
+                if score > best_score:
+                    second_score = best_score
+                    best_score = score
+                    best_target = entry
+                elif score > second_score:
+                    second_score = score
+
+            if best_target is None:
+                continue
+            effective_second = -1.0 if num_targets == 1 else second_score
+            if best_score >= sim_thresh and (best_score - effective_second) >= float(min_margin):
+                assignments[fid] = {
+                    "cluster_id": best_target["cluster_id"],
+                    "person_name": best_target["person_name"],
+                    "score": round(best_score, 4),
+                }
+
+        return {
+            "assignments": assignments,
+            "mode": mode,
+            "target_groups_count": len(target_entries),
+            "total_unidentified": len(unid_faces),
+        }

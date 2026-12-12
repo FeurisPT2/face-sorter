@@ -24,6 +24,8 @@ from schemas import CLUSTER_ID_PATTERN
 
 logger = logging.getLogger(__name__)
 
+_UNSET = object()
+
 VALID_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".arw"}
 
 
@@ -69,6 +71,10 @@ class AppState:
         self.current_recognition_model: str = "arcface_r50"
         self.current_clustering_method: str = "agglomerative"
         self.current_min_sharpness: float = 120.0
+        self.current_flip_tta: bool = False
+        self.current_det_size: int = 1280
+        self.target_people: Optional[int] = None
+        self.group_unidentified: bool = False
 
         self.scan_pause_event = threading.Event()
         self.scan_pause_event.set()
@@ -135,6 +141,8 @@ class AppState:
         recognition_model: str,
         clustering_method: str = "agglomerative",
         min_sharpness: float = 120.0,
+        flip_tta: bool = False,
+        det_size: int = 1280,
     ) -> bool:
         """Atomically transition idle/done/error -> scanning and launch background scan thread."""
         with self.lock:
@@ -160,6 +168,8 @@ class AppState:
             self.current_recognition_model = recognition_model
             self.current_clustering_method = clustering_method
             self.current_min_sharpness = float(min_sharpness)
+            self.current_flip_tta = bool(flip_tta)
+            self.current_det_size = int(det_size)
 
             try:
                 self.clear_face_cache_dir()
@@ -176,6 +186,8 @@ class AppState:
                     recognition_model,
                     clustering_method,
                     min_sharpness,
+                    bool(flip_tta),
+                    int(det_size),
                 ),
                 daemon=True,
                 name="face-sorter-scan",
@@ -192,6 +204,8 @@ class AppState:
         recognition_model: str = "arcface_r50",
         clustering_method: str = "agglomerative",
         min_sharpness: float = 120.0,
+        flip_tta: bool = False,
+        det_size: int = 1280,
     ):
         scan_started = time.monotonic()
         try:
@@ -200,6 +214,8 @@ class AppState:
                 detection_model=detection_model,
                 recognition_model=recognition_model,
                 min_sharpness=min_sharpness,
+                flip_tta=flip_tta,
+                det_size=det_size,
             )
             with self.lock:
                 self.processor = local_processor
@@ -246,8 +262,9 @@ class AppState:
             processed_count = 0
 
             if use_gpu_pipeline:
-                io_workers = min(max(2, num_workers), 8)
-                max_in_flight = min(io_workers * 2, 12)
+                io_workers = min(max(4, num_workers), 12)
+                max_in_flight = min(io_workers * 2, 16)
+                use_fixed_sq = detection_model in ("scrfd", "retinaface")
                 with self.lock:
                     self.scan_state["current_file"] = (
                         f"Đang nạp mô hình lên {provider_info['device_label']}..."
@@ -255,10 +272,11 @@ class AppState:
                 local_processor.load_models()
                 with self.lock:
                     self.scan_state["current_file"] = (
-                        f"Đang quét trên {provider_info['device_label']} ({io_workers} luồng đọc ảnh)..."
+                        f"Đang quét trên {provider_info['device_label']} ({io_workers} luồng tiền xử lý)..."
                     )
 
                 executor = ThreadPoolExecutor(max_workers=io_workers)
+                crop_writer = ThreadPoolExecutor(max_workers=2)
                 try:
                     pending_futures = {}
                     img_idx = 0
@@ -268,7 +286,14 @@ class AppState:
                         nonlocal img_idx
                         if img_idx < total_imgs:
                             img_file = image_files[img_idx]
-                            future = executor.submit(FaceProcessor.decode_image, img_file)
+                            future = executor.submit(
+                                FaceProcessor.prepare_image_for_scan,
+                                img_file,
+                                detection_model,
+                                det_size,
+                                1920,
+                                use_fixed_sq,
+                            )
                             pending_futures[future] = img_file
                             img_idx += 1
 
@@ -311,11 +336,17 @@ class AppState:
                                 self.scan_state["processed_files"] = processed_count
 
                             img = None
+                            img_enhanced = None
                             try:
-                                img = future.result()
+                                img, img_enhanced, eff_dim = future.result()
                                 if img is not None:
                                     faces = local_processor.scan_decoded_image(
-                                        img_file, img, self.cache_dir
+                                        img_file,
+                                        img,
+                                        self.cache_dir,
+                                        precomputed_enhanced=img_enhanced,
+                                        effective_max_dim_override=eff_dim,
+                                        crop_writer=crop_writer,
                                     )
                                     if faces:
                                         faces_accumulator.extend(faces)
@@ -326,10 +357,11 @@ class AppState:
                             except Exception as e:
                                 logger.warning("Lỗi khi xử lý ảnh GPU %s: %s", img_file.name, e)
                             finally:
-                                del img
+                                del img, img_enhanced
                 finally:
                     stopped = self.scan_stop_event.is_set()
                     executor.shutdown(wait=not stopped, cancel_futures=stopped)
+                    crop_writer.shutdown(wait=True)
             else:
                 with self.lock:
                     self.scan_state["current_file"] = f"Khởi tạo {max_workers} luồng xử lý song song..."
@@ -359,7 +391,14 @@ class AppState:
                     executor = ProcessPoolExecutor(
                         max_workers=max_workers,
                         initializer=_init_worker,
-                        initargs=(models_dir_str, detection_model, recognition_model, min_sharpness),
+                        initargs=(
+                            models_dir_str,
+                            detection_model,
+                            recognition_model,
+                            min_sharpness,
+                            flip_tta,
+                            det_size,
+                        ),
                     )
                     try:
                         pending_futures = {}
@@ -473,6 +512,8 @@ class AppState:
                     "rec_model": recognition_model,
                     "clustering_method": clustering_method,
                     "min_sharpness": min_sharpness,
+                    "flip_tta": bool(flip_tta),
+                    "det_size": int(det_size),
                     "duration_seconds": duration_seconds,
                 },
             )
@@ -504,6 +545,7 @@ class AppState:
             self.face_person_names.clear()
             self.custom_assignments.clear()
             self.current_source_dir = None
+            self.target_people = None
             self.scan_state = self._default_scan_state()
             self.clear_face_cache_dir()
 
@@ -531,6 +573,8 @@ class AppState:
 
     @staticmethod
     def _default_name_for_cluster(cluster_id: str) -> str:
+        if cluster_id == "person_unidentified":
+            return "Chưa xác định (ảnh lẻ)"
         tail = cluster_id.split("_")[-1]
         if "person_unidentified" in cluster_id:
             return f"Người chưa biết {tail}"
@@ -540,7 +584,13 @@ class AppState:
         except ValueError:
             return f"Nhóm {cluster_id}"
 
-    def run_clustering(self, eps: Optional[float] = None, method: Optional[str] = None):
+    def run_clustering(
+        self,
+        eps: Optional[float] = None,
+        method: Optional[str] = None,
+        target_people=_UNSET,
+        group_unidentified=_UNSET,
+    ):
         """Run clustering and merge manual overrides & majority-voted person names."""
         with self.lock:
             if eps is None:
@@ -553,6 +603,14 @@ class AppState:
             else:
                 self.current_clustering_method = method
 
+            if target_people is not _UNSET:
+                self.target_people = (
+                    int(target_people) if target_people is not None and int(target_people) > 0 else None
+                )
+
+            if group_unidentified is not _UNSET and group_unidentified is not None:
+                self.group_unidentified = bool(group_unidentified)
+
             if not self.scan_results:
                 self.clustered_groups = {}
                 return
@@ -562,6 +620,8 @@ class AppState:
                 eps=eps,
                 method=method,
                 recognition_model=self.current_recognition_model,
+                target_people=self.target_people,
+                group_unidentified=self.group_unidentified,
             )
             face_map = {face["id"]: face for face in updated_faces}
 
@@ -619,7 +679,8 @@ class AppState:
 
             self.person_names = new_person_names
             sorted_groups = sorted(
-                name_to_group.values(), key=lambda g: len(g["faces"]), reverse=True
+                name_to_group.values(),
+                key=lambda g: (g["cluster_id"] == "person_unidentified", -len(g["faces"])),
             )
             self.clustered_groups = {g["cluster_id"]: g for g in sorted_groups}
 
@@ -648,7 +709,12 @@ class AppState:
 
             for face in src_group["faces"]:
                 self.custom_assignments[face["id"]] = target_cluster_id
-                if target_name and not target_name.startswith("Nhóm người") and not target_name.startswith("Người chưa"):
+                if (
+                    target_name
+                    and not target_name.startswith("Nhóm người")
+                    and not target_name.startswith("Người chưa")
+                    and not target_name.startswith("Chưa xác định")
+                ):
                     self.face_person_names[face["id"]] = target_name
 
             if target_name:
@@ -658,6 +724,7 @@ class AppState:
                 target_name
                 and not target_name.startswith("Nhóm người")
                 and not target_name.startswith("Người chưa")
+                and not target_name.startswith("Chưa xác định")
             ):
                 for face in tgt_group.get("faces", []):
                     raw = self.face_index.get(face["id"])
@@ -714,6 +781,7 @@ class AppState:
                     target_name
                     and not target_name.startswith("Nhóm người")
                     and not target_name.startswith("Người chưa")
+                    and not target_name.startswith("Chưa xác định")
                 ):
                     self.face_person_names[fid] = target_name
                 else:
@@ -729,4 +797,49 @@ class AppState:
                 "to_group_name": target_name,
                 "face_crop_image": first_face.get("crop_image", ""),
                 "photo_name": first_face.get("original_image_name", ""),
+            }
+
+    def assign_unidentified_faces(
+        self,
+        min_similarity: Optional[float] = None,
+        min_margin: float = 0.04,
+        named_only: Optional[bool] = None,
+    ) -> dict:
+        """Auto-assign unidentified faces to named or multi-face anchor groups."""
+        with self.lock:
+            if not self.scan_results or not self.clustered_groups:
+                raise HTTPException(
+                    status_code=400, detail="Chưa có dữ liệu phân nhóm để xử lý."
+                )
+
+            res = FaceClusterer.assign_unidentified_multiview(
+                self.scan_results,
+                self.clustered_groups,
+                recognition_model=self.current_recognition_model,
+                min_similarity=min_similarity,
+                min_margin=min_margin,
+                named_only=named_only,
+            )
+            assignments = res["assignments"]
+            if assignments:
+                for fid, info in assignments.items():
+                    target_cid = info["cluster_id"]
+                    target_name = info["person_name"]
+                    self.custom_assignments[fid] = target_cid
+                    if not FaceClusterer._is_default_group_name(target_name):
+                        self.face_person_names[fid] = target_name
+                self.run_clustering()
+
+            remaining_unid = 0
+            for grp in self.clustered_groups.values():
+                cid = grp.get("cluster_id", "")
+                if cid == "person_unidentified" or cid.startswith("person_unidentified_"):
+                    remaining_unid += len(grp.get("faces", []))
+
+            return {
+                "assigned_count": len(assignments),
+                "remaining_unidentified": remaining_unid,
+                "mode": res["mode"],
+                "target_groups_count": res["target_groups_count"],
+                "groups": list(self.clustered_groups.values()),
             }

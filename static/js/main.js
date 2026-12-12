@@ -10,6 +10,7 @@ import {
     debouncedCluster,
     fetchClusters,
     renderPeopleGrid,
+    triggerAssignUnidentified,
     triggerAutoTune,
     updateSensitivityVisualizer,
     updateStructureVisualizer,
@@ -379,7 +380,63 @@ function initEvents() {
         }
     });
 
+    elements.detSizeSelect?.addEventListener('change', (e) => {
+        const val = parseInt(e.target.value, 10);
+        if (Number.isFinite(val)) {
+            state.detSize = val;
+        }
+    });
+
+    elements.flipTtaCheckbox?.addEventListener('change', (e) => {
+        state.flipTta = Boolean(e.target.checked);
+    });
+
     elements.btnAutoTune?.addEventListener('click', triggerAutoTune);
+    elements.btnAssignUnidentified?.addEventListener('click', triggerAssignUnidentified);
+
+    const parseTargetPeopleInput = () => {
+        const raw = elements.targetPeopleInput?.value.trim() || '';
+        if (!raw) return null;
+        const parsed = parseInt(raw, 10);
+        if (!Number.isFinite(parsed) || parsed < 1) return null;
+        return Math.min(2000, parsed);
+    };
+
+    const applyTargetPeople = () => {
+        const val = parseTargetPeopleInput();
+        state.targetPeople = val;
+        if (elements.targetPeopleInput) {
+            elements.targetPeopleInput.value = val !== null ? String(val) : '';
+        }
+        if (state.clusteredGroups && Object.keys(state.clusteredGroups).length > 0) {
+            triggerAutoTune();
+        }
+    };
+
+    elements.btnApplyTarget?.addEventListener('click', applyTargetPeople);
+    elements.targetPeopleInput?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            applyTargetPeople();
+        }
+    });
+    elements.targetPeopleInput?.addEventListener('change', () => {
+        const val = parseTargetPeopleInput();
+        state.targetPeople = val;
+        if (val === null && state.clusteredGroups && Object.keys(state.clusteredGroups).length > 0) {
+            fetchClusters(state.sensitivity);
+        }
+    });
+
+    if (elements.groupUnidentifiedCheckbox) {
+        state.groupUnidentified = Boolean(elements.groupUnidentifiedCheckbox.checked);
+        elements.groupUnidentifiedCheckbox.addEventListener('change', (e) => {
+            state.groupUnidentified = Boolean(e.target.checked);
+            if (state.clusteredGroups && Object.keys(state.clusteredGroups).length > 0) {
+                fetchClusters(state.sensitivity);
+            }
+        });
+    }
 
     if (elements.filterAll && elements.filterWarnings) {
         elements.filterAll.addEventListener('click', () => {
@@ -419,12 +476,28 @@ function initEvents() {
                     }
                 }
 
-                const defaultVal = Math.min(Math.max(4, Math.floor(cpuCount / 2)), cpuCount);
+                const defaultVal = info.is_gpu
+                    ? Math.min(12, Math.max(6, cpuCount - 2), cpuCount)
+                    : Math.min(Math.max(4, Math.floor(cpuCount / 2)), cpuCount);
                 elements.workersSlider.value = defaultVal;
                 state.workers = defaultVal;
                 if (elements.workersValue) {
                     elements.workersValue.textContent = defaultVal;
                 }
+            }
+
+            if (info.is_gpu) {
+                if (elements.flipTtaCheckbox) {
+                    elements.flipTtaCheckbox.checked = true;
+                    state.flipTta = true;
+                }
+                if (elements.gpuRecommendHint) {
+                    elements.gpuRecommendHint.textContent =
+                        `Đã phát hiện ${info.device_label}: Đã bật Flip TTA. Khuyên dùng SCRFD 10G + Ensemble GlintR100+R50 + 1600px + Flip TTA + k-Reciprocal Re-ranking để chính xác tối đa.`;
+                }
+            } else if (elements.gpuRecommendHint) {
+                elements.gpuRecommendHint.textContent =
+                    'Đang chạy CPU: giữ 1280px và tắt Flip TTA để quét nhanh hơn.';
             }
         })
         .catch((err) => console.log('System info fetch error:', err));

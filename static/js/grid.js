@@ -7,32 +7,47 @@ export const debouncedCluster = debounce((sensitivity) => {
     fetchClusters(sensitivity);
 }, 200);
 
+function applyClusterGroupsToUI(groups) {
+    state.clusteredGroups = {};
+    groups.forEach((g) => {
+        state.clusteredGroups[g.cluster_id] = g;
+    });
+
+    const mainCount = groups.filter((g) => g.cluster_id !== 'person_unidentified').length;
+    const hasBucket = groups.length !== mainCount;
+    elements.statTotalPeople.textContent = hasBucket
+        ? `${mainCount} (+lẻ)`
+        : String(groups.length);
+    elements.statTotalPeople.title = hasBucket
+        ? `${mainCount} nhóm chính + 1 nhóm ảnh lẻ chưa xác định`
+        : `${groups.length} nhóm`;
+
+    renderPeopleGrid();
+
+    if (state.activeGroup && state.clusteredGroups[state.activeGroup.cluster_id]) {
+        openGroupDetails(state.activeGroup.cluster_id);
+    }
+
+    if (groups.length > 0) {
+        elements.configNaming.classList.remove('disabled-before-scan');
+    }
+}
+
 export function fetchClusters(sensitivity, triggerWizardAfterFetch = false) {
     elements.appStatusBadge.className = 'status-badge scanning';
     elements.appStatusText.textContent = 'Đang xếp nhóm khuôn mặt...';
 
     const eps = (1.0 - sensitivity).toFixed(2);
     const method = encodeURIComponent(state.clusteringMethod || 'agglomerative');
-    return apiFetch(`/api/cluster?eps=${eps}&method=${method}`)
+    const targetPeople = state.targetPeople && state.targetPeople > 0 ? state.targetPeople : 0;
+    const groupUnidentified = state.groupUnidentified ? 'true' : 'false';
+    return apiFetch(
+        `/api/cluster?eps=${eps}&method=${method}&target_people=${targetPeople}&group_unidentified=${groupUnidentified}`
+    )
         .then((groups) => {
-            state.clusteredGroups = {};
-            groups.forEach((g) => {
-                state.clusteredGroups[g.cluster_id] = g;
-            });
-
+            applyClusterGroupsToUI(groups);
             elements.appStatusBadge.className = 'status-badge done';
             elements.appStatusText.textContent = 'Đã cập nhật phân loại';
-            elements.statTotalPeople.textContent = groups.length;
-
-            renderPeopleGrid();
-
-            if (state.activeGroup && state.clusteredGroups[state.activeGroup.cluster_id]) {
-                openGroupDetails(state.activeGroup.cluster_id);
-            }
-
-            if (groups.length > 0) {
-                elements.configNaming.classList.remove('disabled-before-scan');
-            }
 
             if (triggerWizardAfterFetch && groups.length > 0) {
                 setTimeout(async () => {
@@ -71,6 +86,9 @@ export function renderPeopleGrid() {
 
     groups.sort((a, b) => {
         if (state.sortByOption === 'size_desc') {
+            const aUnid = a.group.cluster_id === 'person_unidentified';
+            const bUnid = b.group.cluster_id === 'person_unidentified';
+            if (aUnid !== bUnid) return aUnid ? 1 : -1;
             return b.group.faces.length - a.group.faces.length;
         }
         if (state.sortByOption === 'size_asc') {
@@ -103,7 +121,10 @@ export function renderPeopleGrid() {
 
     groups.forEach(({ group, suspiciousCount }) => {
         const card = document.createElement('div');
-        card.className = 'person-card';
+        card.className =
+            group.cluster_id === 'person_unidentified'
+                ? 'person-card person-card-unidentified'
+                : 'person-card';
         card.dataset.clusterId = group.cluster_id;
         card.setAttribute('role', 'button');
         card.setAttribute('tabindex', '0');
@@ -221,12 +242,24 @@ export function triggerAutoTune() {
 
     showToast('Đang phân tích đặc trưng để tìm độ nhạy tốt nhất...', 'info');
 
-    const method = encodeURIComponent(state.clusteringMethod || 'agglomerative');
-    apiFetch(`/api/auto-tune?method=${method}`, { method: 'POST' })
+    const method = state.clusteringMethod || 'agglomerative';
+    const targetPeople = state.targetPeople && state.targetPeople > 0 ? state.targetPeople : 0;
+    const groupUnidentified = Boolean(state.groupUnidentified);
+    apiFetch('/api/auto-tune', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            method,
+            target_people: targetPeople,
+            group_unidentified: groupUnidentified,
+        }),
+    })
         .then((data) => {
             const optimalSensitivity = data.optimal_sensitivity;
+            const groupsHint =
+                data.main_groups != null ? ` • ${data.main_groups} nhóm chính` : '';
             showToast(
-                `Đã tìm thấy cấu hình tối ưu: Độ nhạy = ${optimalSensitivity.toFixed(2)}`,
+                `Đã tối ưu: Độ nhạy = ${optimalSensitivity.toFixed(2)}${groupsHint}`,
                 'success'
             );
 
@@ -243,6 +276,36 @@ export function triggerAutoTune() {
         .finally(() => {
             elements.btnAutoTune.disabled = false;
             elements.btnAutoTune.innerHTML = originalContent;
+        });
+}
+
+export function triggerAssignUnidentified() {
+    if (!elements.btnAssignUnidentified) return;
+
+    elements.btnAssignUnidentified.disabled = true;
+    const originalText = elements.btnAssignUnidentified.textContent;
+    elements.btnAssignUnidentified.textContent = 'Đang đối chiếu đa góc nhìn...';
+
+    apiFetch('/api/assign-unidentified', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+    })
+        .then((data) => {
+            if (Array.isArray(data.groups)) {
+                applyClusterGroupsToUI(data.groups);
+            }
+            showToast(
+                data.message || `Đã gán thêm ${data.assigned_count || 0} ảnh lẻ.`,
+                data.assigned_count > 0 ? 'success' : 'info'
+            );
+        })
+        .catch((err) => {
+            showToast(err.message || 'Không thể phân loại lại ảnh lẻ.', 'error');
+        })
+        .finally(() => {
+            elements.btnAssignUnidentified.disabled = false;
+            elements.btnAssignUnidentified.textContent = originalText;
         });
 }
 

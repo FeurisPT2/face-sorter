@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/styles.css?v=2.1">
+    <link rel="stylesheet" href="/static/styles.css?v=2.2">
 </head>
 <body>
     <div class="app-container">
@@ -66,9 +66,23 @@
                     <select id="rec-model-select" class="select-glass">
                         <option value="arcface_r50" selected>ArcFace ResNet50 (Cân bằng - Khuyên dùng)</option>
                         <option value="glintr100">Glint360K ResNet100 FP32 (Cực nét)</option>
+                        <option value="ensemble_r100_r50">Ensemble GlintR100 + ArcFace R50 (1024-D - Cực chính xác GPU)</option>
                         <option value="sface">SFace (Siêu nhanh &amp; Nhẹ)</option>
                     </select>
                 </div>
+                <div class="input-group" style="margin-top: 12px;">
+                    <label for="det-size-select">Độ phân giải phát hiện (Detection Size)</label>
+                    <select id="det-size-select" class="select-glass">
+                        <option value="640">640px (Siêu tốc - Chân dung gần)</option>
+                        <option value="1280" selected>1280px (Cân bằng - Khuyên dùng)</option>
+                        <option value="1600">1600px (Siêu nét GPU - Ảnh tập thể đông)</option>
+                    </select>
+                </div>
+                <label class="clustering-checkbox-row" for="flip-tta-checkbox" style="margin-top: 10px;">
+                    <input type="checkbox" id="flip-tta-checkbox">
+                    <span>Flip TTA (Quét 2 chiều tăng độ chính xác — khuyên bật trên GPU)</span>
+                </label>
+                <p id="gpu-recommend-hint" class="input-hint" style="margin-top: 6px;"></p>
             </div>
 
             <div class="sidebar-section">
@@ -122,6 +136,7 @@
                     <label for="cluster-method-select">Thuật toán phân cụm</label>
                     <select id="cluster-method-select" class="select-glass">
                         <option value="agglomerative" selected>Agglomerative Average (Ít gộp nhầm)</option>
+                        <option value="rerank">k-Reciprocal Re-ranking (Chính xác nhất - Khuyên dùng)</option>
                         <option value="chinese_whispers">Chinese Whispers (Đồ thị - Nhanh)</option>
                         <option value="dbscan">DBSCAN (Cổ điển)</option>
                     </select>
@@ -138,6 +153,23 @@
                     <button id="btn-auto-tune" class="btn btn-secondary btn-full btn-emerald-outline">
                         <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width: 16px; height: 16px;" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
                         Tự động tối ưu ⚡
+                    </button>
+
+                    <div class="input-group clustering-target-group">
+                        <label for="target-people-input">Số thành viên dự kiến (tùy chọn)</label>
+                        <div class="input-wrapper input-wrapper-row">
+                            <input type="number" id="target-people-input" min="1" max="2000" placeholder="Ví dụ: 50" aria-label="Số thành viên dự kiến">
+                            <button id="btn-apply-target" class="btn btn-secondary btn-compact-target" type="button" title="Tự động căn chỉnh độ nhạy theo sĩ số">Căn chỉnh</button>
+                        </div>
+                        <p class="input-hint">Nhập sĩ số lớp (vd: 50) và bấm Căn chỉnh để tự động gom các nhóm bị tách mảnh của cùng một người.</p>
+                    </div>
+
+                    <label class="clustering-checkbox-row" for="group-unidentified-checkbox">
+                        <input type="checkbox" id="group-unidentified-checkbox" checked>
+                        <span>Gom mặt lẻ (1 ảnh) vào 1 nhóm "Chưa xác định"</span>
+                    </label>
+                    <button id="btn-assign-unidentified" class="btn btn-secondary btn-full btn-mt-10 btn-indigo-outline" type="button" title="Đối chiếu đa góc nhìn để ghép ảnh lẻ vào các nhóm chính / đã đặt tên">
+                        Phân loại lại ảnh lẻ (Multi-view)
                     </button>
 
                     <!-- Interactive Sensitivity Visualizer -->

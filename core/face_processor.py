@@ -66,7 +66,14 @@ def get_ort_provider_info(available_providers=None) -> dict:
 # This avoids re-loading RetinaFace + ArcFace models for every single image.
 _worker_processor = None
 
-def _init_worker(models_dir_str, det_model="scrfd", rec_model="arcface_r50", min_sharpness=None):
+def _init_worker(
+    models_dir_str,
+    det_model="scrfd",
+    rec_model="arcface_r50",
+    min_sharpness=None,
+    flip_tta: bool = False,
+    det_size: int = 1280,
+):
     """Called once when a worker process starts. Loads models into process-local global."""
     global _worker_processor
     _worker_processor = FaceProcessor(
@@ -74,6 +81,8 @@ def _init_worker(models_dir_str, det_model="scrfd", rec_model="arcface_r50", min
         detection_model=det_model,
         recognition_model=rec_model,
         min_sharpness=min_sharpness,
+        flip_tta=flip_tta,
+        det_size=det_size,
     )
     _worker_processor.load_models()
 
@@ -131,6 +140,8 @@ class FaceProcessor:
         detection_model="scrfd",
         recognition_model="arcface_r50",
         min_sharpness=None,
+        flip_tta: bool = False,
+        det_size: int = 1280,
     ):
         if models_dir is None:
             models_dir = Path(__file__).parent.parent / "models"
@@ -143,6 +154,8 @@ class FaceProcessor:
         self.min_sharpness = (
             self.MIN_LAPLACIAN_VAR if min_sharpness is None else float(min_sharpness)
         )
+        self.flip_tta = bool(flip_tta)
+        self.det_size = int(det_size)
 
         # Setup paths based on selected models
         if detection_model == "yunet":
@@ -162,7 +175,18 @@ class FaceProcessor:
             self.detector_name = "SCRFD 10G (Phát hiện khuôn mặt)"
             self.min_det_score = 0.50
 
-        if recognition_model in ("glintr100", "arcface_r100"):
+        self.secondary_recognizer_path = None
+        self.secondary_recognizer_url = None
+        self.secondary_recognizer_name = None
+
+        if recognition_model == "ensemble_r100_r50":
+            self.recognizer_path = self.models_dir / "glintr100.onnx"
+            self.recognizer_url = self.GLINTR100_URL
+            self.recognizer_name = "Glint360K ResNet100 FP32 (Ensemble 1/2)"
+            self.secondary_recognizer_path = self.models_dir / "w600k_r50.onnx"
+            self.secondary_recognizer_url = self.ARCFACE_URL
+            self.secondary_recognizer_name = "ArcFace ResNet50 (Ensemble 2/2)"
+        elif recognition_model in ("glintr100", "arcface_r100"):
             self.recognizer_path = self.models_dir / "glintr100.onnx"
             self.recognizer_url = self.GLINTR100_URL
             self.recognizer_name = "Glint360K ResNet100 FP32 (Nhận diện khuôn mặt)"
@@ -177,9 +201,16 @@ class FaceProcessor:
 
         self.detector_session = None
         self.recognizer_session = None
+        self.secondary_recognizer_session = None
+        self.secondary_rec_input_name = None
+        self.secondary_rec_output_name = None
         self.detector = None
         self.recognizer = None
         self.active_provider = "CPUExecutionProvider"
+        self.is_gpu_active = False
+        self._rec_supports_batch = None
+        self._rec_batch_session_id = None
+        self._rec_batch_support = {}
 
     @staticmethod
     def select_providers(available_providers=None) -> dict:
@@ -279,6 +310,12 @@ class FaceProcessor:
 
         download_with_progress(self.detector_url, self.detector_path, self.detector_name)
         download_with_progress(self.recognizer_url, self.recognizer_path, self.recognizer_name)
+        if self.secondary_recognizer_path is not None:
+            download_with_progress(
+                self.secondary_recognizer_url,
+                self.secondary_recognizer_path,
+                self.secondary_recognizer_name,
+            )
 
     def load_models(self):
         """Initializes ONNX Runtime sessions or OpenCV structures for selected models."""
@@ -287,6 +324,12 @@ class FaceProcessor:
         provider_info = get_ort_provider_info()
         opts = self._build_session_options(provider_info)
         self.active_provider = provider_info["primary"]
+        self._rec_supports_batch = None
+        self._rec_batch_session_id = None
+        self._rec_batch_support = {}
+        self.secondary_recognizer_session = None
+        self.secondary_rec_input_name = None
+        self.secondary_rec_output_name = None
 
         # Initialize detector session or OpenCV structure
         if self.detection_model == "yunet":
@@ -340,6 +383,21 @@ class FaceProcessor:
             self.recognizer_session = self._create_ort_session(self.recognizer_path, opts, provider_info)
             self.rec_input_name = self.recognizer_session.get_inputs()[0].name
             self.rec_output_name = self.recognizer_session.get_outputs()[0].name
+            if (
+                self.recognition_model == "ensemble_r100_r50"
+                and self.secondary_recognizer_path is not None
+            ):
+                self.secondary_recognizer_session = self._create_ort_session(
+                    self.secondary_recognizer_path, opts, provider_info
+                )
+                self.secondary_rec_input_name = self.secondary_recognizer_session.get_inputs()[0].name
+                self.secondary_rec_output_name = (
+                    self.secondary_recognizer_session.get_outputs()[0].name
+                )
+
+        self.is_gpu_active = bool(
+            provider_info["is_gpu"] and self.active_provider != "CPUExecutionProvider"
+        )
 
     @staticmethod
     @functools.lru_cache(maxsize=32)
@@ -410,7 +468,8 @@ class FaceProcessor:
             landms[:, idx:idx+2] = priors[:, 0:2] + pre[:, idx:idx+2] * variance[0] * priors[:, 2:4]
         return landms
 
-    def _apply_clahe(self, img):
+    @staticmethod
+    def _apply_clahe(img):
         """
         Apply CLAHE (Contrast Limited Adaptive Histogram Equalization) to improve
         face detection in challenging lighting conditions common in yearbook photos.
@@ -464,11 +523,17 @@ class FaceProcessor:
             preds.append(np.stack([px, py], axis=-1))
         return np.concatenate(preds, axis=-1)
 
-    def _detect_faces_scrfd(self, img_detect, scale_x, scale_y, score_thresh=0.50):
+    def _detect_faces_scrfd(
+        self, img_detect, scale_x, scale_y, score_thresh=0.50, fixed_square_dim=None
+    ):
         """Run InsightFace SCRFD 10G inference and decode multi-stride boxes & 5 landmarks."""
         dh, dw = img_detect.shape[:2]
-        pad_h = max(32, ceil(dh / 32) * 32)
-        pad_w = max(32, ceil(dw / 32) * 32)
+        if fixed_square_dim is not None:
+            sq = max(32, ceil(max(dh, dw, int(fixed_square_dim)) / 32) * 32)
+            pad_h, pad_w = sq, sq
+        else:
+            pad_h = max(32, ceil(dh / 32) * 32)
+            pad_w = max(32, ceil(dw / 32) * 32)
         if pad_h != dh or pad_w != dw:
             padded = np.zeros((pad_h, pad_w, 3), dtype=np.uint8)
             padded[:dh, :dw] = img_detect
@@ -527,7 +592,9 @@ class FaceProcessor:
 
         return result_faces
 
-    def _detect_faces_at_scale(self, img, max_dim, pre_scaled=False, orig_shape=None):
+    def _detect_faces_at_scale(
+        self, img, max_dim, pre_scaled=False, orig_shape=None, fixed_square_dim=None
+    ):
         """
         Detect faces in image at a specific max dimension scale using SCRFD, RetinaFace, or YuNet.
         When pre_scaled=True, `img` is already resized to fit `max_dim` and `orig_shape`
@@ -573,14 +640,28 @@ class FaceProcessor:
 
         if self.detection_model == "scrfd":
             return self._detect_faces_scrfd(
-                img_detect, scale_x, scale_y, score_thresh=self.min_det_score
+                img_detect,
+                scale_x,
+                scale_y,
+                score_thresh=self.min_det_score,
+                fixed_square_dim=fixed_square_dim,
             )
 
         # Preprocessing: BGR mean subtraction, channel transpose, batch expand for RetinaFace ONNX
-        img_input = img_detect.astype(np.float32)
-        img_input -= np.array([104.0, 117.0, 123.0], dtype=np.float32)
-        img_input = img_input.transpose(2, 0, 1)  # (H, W, C) -> (C, H, W)
-        img_input = np.expand_dims(img_input, axis=0)  # (1, C, H, W)
+        if fixed_square_dim is not None:
+            sq = max(32, ceil(max(dh, dw, int(fixed_square_dim)) / 32) * 32)
+            canvas = np.zeros((sq, sq, 3), dtype=np.float32)
+            sub = img_detect.astype(np.float32)
+            sub -= np.array([104.0, 117.0, 123.0], dtype=np.float32)
+            canvas[:dh, :dw] = sub
+            img_input = np.expand_dims(canvas.transpose(2, 0, 1), axis=0)
+            infer_h, infer_w = sq, sq
+        else:
+            img_input = img_detect.astype(np.float32)
+            img_input -= np.array([104.0, 117.0, 123.0], dtype=np.float32)
+            img_input = img_input.transpose(2, 0, 1)  # (H, W, C) -> (C, H, W)
+            img_input = np.expand_dims(img_input, axis=0)  # (1, C, H, W)
+            infer_h, infer_w = dh, dw
 
         try:
             outputs = self.detector_session.run(
@@ -604,16 +685,19 @@ class FaceProcessor:
             logger.warning("RetinaFace inference error at scale %s: %s", max_dim, e)
             return []
 
-        priors = self._generate_priors((dh, dw))
+        priors = self._generate_priors((infer_h, infer_w))
 
         boxes = self._decode_boxes(loc, priors)
         landmarks = self._decode_landmarks(landms, priors)
 
-        # Scale decoded coordinates from normalized (0..1) to actual pixel coordinates on img_detect
-        scale_box = np.array([dw, dh, dw, dh], dtype=np.float32)
+        # Scale decoded coordinates from normalized (0..1) to actual pixel coordinates on infer grid
+        scale_box = np.array([infer_w, infer_h, infer_w, infer_h], dtype=np.float32)
         boxes = boxes * scale_box
 
-        scale_landms = np.array([dw, dh, dw, dh, dw, dh, dw, dh, dw, dh], dtype=np.float32)
+        scale_landms = np.array(
+            [infer_w, infer_h, infer_w, infer_h, infer_w, infer_h, infer_w, infer_h, infer_w, infer_h],
+            dtype=np.float32,
+        )
         landmarks = landmarks * scale_landms
 
         if conf.shape[1] == 2:
@@ -631,6 +715,19 @@ class FaceProcessor:
         boxes = boxes[idx_keep]
         scores = scores[idx_keep]
         landmarks = landmarks[idx_keep]
+
+        if fixed_square_dim is not None and len(boxes) > 0:
+            cx = (boxes[:, 0] + boxes[:, 2]) * 0.5
+            cy = (boxes[:, 1] + boxes[:, 3]) * 0.5
+            in_bounds = (cx >= 0.0) & (cx <= dw) & (cy >= 0.0) & (cy <= dh)
+            boxes = boxes[in_bounds]
+            scores = scores[in_bounds]
+            landmarks = landmarks[in_bounds]
+            if len(boxes) > 0:
+                boxes[:, 0::2] = np.clip(boxes[:, 0::2], 0.0, float(dw))
+                boxes[:, 1::2] = np.clip(boxes[:, 1::2], 0.0, float(dh))
+                landmarks[:, 0::2] = np.clip(landmarks[:, 0::2], 0.0, float(dw))
+                landmarks[:, 1::2] = np.clip(landmarks[:, 1::2], 0.0, float(dh))
 
         inv_box = np.array([scale_x, scale_y, scale_x, scale_y], dtype=np.float32)
         inv_lms = np.array(
@@ -745,23 +842,42 @@ class FaceProcessor:
         aligned_face = cv2.warpAffine(img, M, (112, 112))
         return aligned_face
 
-    def extract_embeddings_batch(self, aligned_faces, batch_size: int = 32):
-        """Extract L2-normalized embeddings for a list of 112x112 aligned BGR faces."""
+    def _run_recognizer_batch(
+        self,
+        aligned_faces,
+        batch_size: int = 32,
+        session=None,
+        input_name: str | None = None,
+        output_name: str | None = None,
+    ):
+        """Extract L2-normalized embeddings for aligned faces with per-session batch caching."""
         if not aligned_faces:
             return []
 
-        if self.recognition_model == "sface":
+        if self.recognition_model == "sface" and session is None:
             return [self.extract_embedding(face) for face in aligned_faces]
 
-        effective_batch = max(1, int(batch_size))
-        try:
-            inputs = self.recognizer_session.get_inputs()
-            if inputs and len(inputs[0].shape) > 0:
-                dim0 = inputs[0].shape[0]
-                if isinstance(dim0, int) and dim0 == 1:
-                    effective_batch = 1
-        except Exception:
-            pass
+        sess = self.recognizer_session if session is None else session
+        in_name = self.rec_input_name if input_name is None else input_name
+        out_name = self.rec_output_name if output_name is None else output_name
+
+        sess_id = id(sess)
+        if self._rec_batch_support.get(sess_id) is False or (
+            sess is self.recognizer_session
+            and self._rec_batch_session_id == sess_id
+            and self._rec_supports_batch is False
+        ):
+            effective_batch = 1
+        else:
+            effective_batch = max(1, int(batch_size))
+            try:
+                inputs = sess.get_inputs()
+                if inputs and len(inputs[0].shape) > 0:
+                    dim0 = inputs[0].shape[0]
+                    if isinstance(dim0, int) and dim0 == 1:
+                        effective_batch = 1
+            except Exception:
+                pass
 
         results = []
         for start in range(0, len(aligned_faces), effective_batch):
@@ -772,9 +888,9 @@ class FaceProcessor:
                 batch_arr[idx] = ((rgb_face - 127.5) / 127.5).transpose(2, 0, 1)
 
             try:
-                outputs = self.recognizer_session.run(
-                    [self.rec_output_name],
-                    {self.rec_input_name: batch_arr},
+                outputs = sess.run(
+                    [out_name],
+                    {in_name: batch_arr},
                 )[0]
                 norms = np.linalg.norm(outputs, axis=1, keepdims=True)
                 norms = np.where(norms > 0, norms, 1.0)
@@ -783,11 +899,17 @@ class FaceProcessor:
             except Exception as e:
                 if len(chunk) == 1:
                     raise
-                logger.warning("Batched recognition failed (%s); falling back to batch=1.", e)
+                self._rec_batch_support[sess_id] = False
+                if sess is self.recognizer_session:
+                    self._rec_batch_session_id = sess_id
+                    self._rec_supports_batch = False
+                logger.warning(
+                    "Batched recognition failed (%s); caching batch=1 for this session.", e
+                )
                 for i in range(len(chunk)):
-                    single_out = self.recognizer_session.run(
-                        [self.rec_output_name],
-                        {self.rec_input_name: batch_arr[i : i + 1]},
+                    single_out = sess.run(
+                        [out_name],
+                        {in_name: batch_arr[i : i + 1]},
                     )[0][0]
                     norm = np.linalg.norm(single_out)
                     if norm > 0:
@@ -795,6 +917,73 @@ class FaceProcessor:
                     results.append(single_out.tolist())
 
         return results
+
+    def extract_embeddings_batch(self, aligned_faces, batch_size: int = 32, flip_tta=None):
+        """Extract L2-normalized embeddings, supporting Flip TTA and dual-model ensemble."""
+        if not aligned_faces:
+            return []
+
+        use_tta = self.flip_tta if flip_tta is None else bool(flip_tta)
+        flipped = [cv2.flip(face, 1) for face in aligned_faces] if use_tta else None
+
+        def _extract_with_optional_tta(sess, in_name, out_name):
+            if not use_tta:
+                return self._run_recognizer_batch(
+                    aligned_faces,
+                    batch_size=batch_size,
+                    session=sess,
+                    input_name=in_name,
+                    output_name=out_name,
+                )
+            combined = self._run_recognizer_batch(
+                list(aligned_faces) + flipped,
+                batch_size=batch_size,
+                session=sess,
+                input_name=in_name,
+                output_name=out_name,
+            )
+            n = len(aligned_faces)
+            fused = []
+            for orig_vec, flip_vec in zip(combined[:n], combined[n:]):
+                avg = np.asarray(orig_vec, dtype=np.float32) + np.asarray(
+                    flip_vec, dtype=np.float32
+                )
+                norm = float(np.linalg.norm(avg))
+                if norm > 0:
+                    avg = avg / norm
+                fused.append(avg.tolist())
+            return fused
+
+        primary_embs = _extract_with_optional_tta(
+            self.recognizer_session, self.rec_input_name, self.rec_output_name
+        )
+
+        if (
+            self.recognition_model == "ensemble_r100_r50"
+            and self.secondary_recognizer_session is not None
+        ):
+            secondary_embs = _extract_with_optional_tta(
+                self.secondary_recognizer_session,
+                self.secondary_rec_input_name,
+                self.secondary_rec_output_name,
+            )
+            w1 = float(np.sqrt(0.60))
+            w2 = float(np.sqrt(0.40))
+            ensemble_embs = []
+            for vec_a, vec_b in zip(primary_embs, secondary_embs):
+                merged = np.concatenate(
+                    [
+                        w1 * np.asarray(vec_a, dtype=np.float32),
+                        w2 * np.asarray(vec_b, dtype=np.float32),
+                    ]
+                )
+                norm = float(np.linalg.norm(merged))
+                if norm > 0:
+                    merged = merged / norm
+                ensemble_embs.append(merged.tolist())
+            return ensemble_embs
+
+        return primary_embs
 
     def extract_embedding(self, aligned_face):
         """
@@ -839,12 +1028,60 @@ class FaceProcessor:
             logger.warning("Error reading image %s: %s", img_path, e)
             return None
 
+    @staticmethod
+    def prepare_image_for_scan(
+        img_path,
+        detection_model: str = "scrfd",
+        det_size: int = 1280,
+        max_dim: int = 1920,
+        use_fixed_square: bool = False,
+    ):
+        """Decode, downscale, and enhance image on CPU workers ahead of GPU inference."""
+        img = FaceProcessor.decode_image(img_path)
+        if img is None:
+            return None, None, int(det_size)
+        h, w = img.shape[:2]
+        if h == 0 or w == 0:
+            return None, None, int(det_size)
+
+        if detection_model == "scrfd" or use_fixed_square:
+            effective_max_dim = int(det_size)
+        elif int(det_size) != 1280:
+            effective_max_dim = int(det_size)
+        else:
+            effective_max_dim = int(max_dim)
+
+        if max(h, w) > effective_max_dim:
+            primary_scale = effective_max_dim / max(h, w)
+            img_primary = cv2.resize(
+                img, (max(1, int(w * primary_scale)), max(1, int(h * primary_scale)))
+            )
+        else:
+            img_primary = img
+
+        img_primary_enhanced = FaceProcessor._apply_clahe(img_primary)
+        return img, img_primary_enhanced, effective_max_dim
+
+    @staticmethod
+    def _save_face_crop(aligned_face, crop_path: Path) -> bool:
+        ok, crop_buf = cv2.imencode(".jpg", aligned_face)
+        if not ok:
+            return False
+        crop_buf.tofile(str(crop_path))
+        return True
+
+    def _models_loaded(self) -> bool:
+        det_ok = self.detector_session is not None or self.detector is not None
+        rec_ok = self.recognizer_session is not None or self.recognizer is not None
+        if self.recognition_model == "ensemble_r100_r50":
+            rec_ok = rec_ok and self.secondary_recognizer_session is not None
+        return det_ok and rec_ok
+
     def scan_image(self, img_path, cache_dir, max_dim=1920):
         """
         Scans a single image, detects faces, aligns & crops them, and extracts embeddings.
         """
-        if (self.detector_session is None and self.detector is None) or \
-           (self.recognizer_session is None and self.recognizer is None):
+        if not self._models_loaded():
             self.load_models()
 
         img_path = Path(img_path)
@@ -854,10 +1091,18 @@ class FaceProcessor:
             return []
         return self.scan_decoded_image(img_path, img, cache_dir, max_dim=max_dim)
 
-    def scan_decoded_image(self, img_path, img, cache_dir, max_dim=1920):
+    def scan_decoded_image(
+        self,
+        img_path,
+        img,
+        cache_dir,
+        max_dim=1920,
+        precomputed_enhanced=None,
+        effective_max_dim_override=None,
+        crop_writer=None,
+    ):
         """Run detection, quality filtering, batched embedding extraction, and crop caching."""
-        if (self.detector_session is None and self.detector is None) or \
-           (self.recognizer_session is None and self.recognizer is None):
+        if not self._models_loaded():
             self.load_models()
 
         img_path = Path(img_path)
@@ -868,26 +1113,48 @@ class FaceProcessor:
         if h == 0 or w == 0:
             return []
 
-        effective_max_dim = min(max_dim, 1280) if self.detection_model == "scrfd" else max_dim
-
-        # Downscale first before applying CLAHE to avoid full-res LAB/CLAHE overhead on large/RAW photos
-        if max(h, w) > effective_max_dim:
-            primary_scale = effective_max_dim / max(h, w)
-            img_primary = cv2.resize(img, (int(w * primary_scale), int(h * primary_scale)))
+        use_fixed_square = bool(
+            self.is_gpu_active and self.detection_model in ("scrfd", "retinaface")
+        )
+        if effective_max_dim_override is not None:
+            effective_max_dim = int(effective_max_dim_override)
+        elif self.detection_model == "scrfd" or use_fixed_square:
+            effective_max_dim = int(self.det_size)
+        elif int(self.det_size) != 1280:
+            effective_max_dim = int(self.det_size)
         else:
-            img_primary = img
+            effective_max_dim = int(max_dim)
 
-        img_primary_enhanced = self._apply_clahe(img_primary)
+        if precomputed_enhanced is not None:
+            img_primary_enhanced = precomputed_enhanced
+        else:
+            # Downscale first before applying CLAHE to avoid full-res LAB/CLAHE overhead on large/RAW photos
+            if max(h, w) > effective_max_dim:
+                primary_scale = effective_max_dim / max(h, w)
+                img_primary = cv2.resize(
+                    img, (max(1, int(w * primary_scale)), max(1, int(h * primary_scale)))
+                )
+            else:
+                img_primary = img
 
-        # SCRFD 10G uses a 3-level FPN (strides 8/16/32) so a single pass at 1280px suffices
+            img_primary_enhanced = self._apply_clahe(img_primary)
+
+        fixed_sq = effective_max_dim if use_fixed_square else None
+
+        # SCRFD 10G uses a 3-level FPN (strides 8/16/32) so a single pass suffices;
+        # on GPU RetinaFace, use a single fixed-square pass to avoid DirectML dynamic-shape thrashing.
         all_faces = list(
             self._detect_faces_at_scale(
-                img_primary_enhanced, effective_max_dim, pre_scaled=True, orig_shape=(h, w)
+                img_primary_enhanced,
+                effective_max_dim,
+                pre_scaled=True,
+                orig_shape=(h, w),
+                fixed_square_dim=fixed_sq,
             )
         )
 
-        # Retain multi-scale pass for RetinaFace and YuNet
-        if self.detection_model != "scrfd":
+        # Retain multi-scale pass for CPU RetinaFace and YuNet
+        if self.detection_model != "scrfd" and not use_fixed_square:
             secondary_dim = int(effective_max_dim * 0.6)
             if max(h, w) > effective_max_dim and secondary_dim > 0:
                 sec_h, sec_w = img_primary_enhanced.shape[:2]
@@ -957,11 +1224,12 @@ class FaceProcessor:
             crop_filename = f"{face_id}.jpg"
             crop_path = cache_dir / crop_filename
 
-            ok, crop_buf = cv2.imencode(".jpg", aligned_face)
-            if not ok:
-                logger.warning("Failed to encode face crop for %s", img_path.name)
-                continue
-            crop_buf.tofile(str(crop_path))
+            if crop_writer is not None:
+                crop_writer.submit(self._save_face_crop, aligned_face.copy(), crop_path)
+            else:
+                if not self._save_face_crop(aligned_face, crop_path):
+                    logger.warning("Failed to encode face crop for %s", img_path.name)
+                    continue
 
             results.append({
                 "id": face_id,

@@ -437,6 +437,8 @@ class FaceLearningStore:
             for i in range(len(cluster_ids)):
                 for j in range(i + 1, len(cluster_ids)):
                     ca, cb = cluster_ids[i], cluster_ids[j]
+                    if ca == "person_unidentified" or cb == "person_unidentified":
+                        continue
                     sigs_a = meta[ca]["sigs"]
                     sigs_b = meta[cb]["sigs"]
                     if self.is_cannot_link(
@@ -491,8 +493,15 @@ class FaceLearningStore:
 
             hints = []
             for cid, centroid in centroids.items():
+                if cid == "person_unidentified":
+                    continue
                 name = meta[cid]["person_name"]
-                if name and not name.startswith("Nhóm người") and not name.startswith("Người chưa"):
+                if (
+                    name
+                    and not name.startswith("Nhóm người")
+                    and not name.startswith("Người chưa")
+                    and not name.startswith("Chưa xác định")
+                ):
                     continue
                 best_name = None
                 best_sim = 0.0

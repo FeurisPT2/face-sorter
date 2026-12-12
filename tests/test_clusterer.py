@@ -182,3 +182,153 @@ def test_sparse_chinese_whispers_and_large_n_guards(monkeypatch):
     faces = [{"id": f"f{i}", "embedding": v} for i, v in enumerate(embs)]
     eps = FaceClusterer.auto_tune_epsilon(faces, verbose=False)
     assert MIN_EPS <= eps <= MAX_EPS
+
+
+def test_centroid_merge_and_target_people_reduces_50_class_fragmentation():
+    rng = np.random.default_rng(2026)
+    dim = 128
+    faces = []
+    fid = 0
+    for p in range(50):
+        base = np.array(make_unit_vec(1000 + p, dim=dim), dtype=np.float64)
+        ortho = rng.normal(size=dim)
+        ortho -= np.dot(ortho, base) * base
+        ortho /= np.linalg.norm(ortho)
+
+        # Sub-cluster A: frontal shots (~0.97 sim to base, ||mean|| < 1)
+        for j in range(3):
+            v = make_perturbed_vec(base.tolist(), 0.04, seed=p * 100 + j)
+            faces.append({"id": f"f_{fid}", "embedding": v})
+            fid += 1
+
+        # Sub-cluster B: angled shots (~0.78 sim to base, splits under raw avg linkage at eps=0.35)
+        angled_center = (0.78 * base + np.sqrt(1.0 - 0.78**2) * ortho)
+        angled_center /= np.linalg.norm(angled_center)
+        for j in range(3):
+            v = make_perturbed_vec(angled_center.tolist(), 0.04, seed=p * 100 + 50 + j)
+            faces.append({"id": f"f_{fid}", "embedding": v})
+            fid += 1
+
+    # Add 15 unrelated noise singletons
+    for n in range(15):
+        faces.append({"id": f"noise_{n}", "embedding": make_unit_vec(9000 + n, dim=dim)})
+
+    # Without consolidation (raw _fit_clusters at strict eps=0.35) would fragment >90 clusters + 15 singletons.
+    # With consolidation + target_people=50 + group_unidentified=True:
+    tuned_eps = FaceClusterer.auto_tune_epsilon(faces, verbose=False, target_people=50)
+    _, groups = FaceClusterer.cluster_faces(
+        faces,
+        eps=tuned_eps,
+        target_people=50,
+        group_unidentified=True,
+    )
+    main_groups = [cid for cid in groups if cid != "person_unidentified"]
+    assert 48 <= len(main_groups) <= 52
+    assert "person_unidentified" in groups
+    assert len(groups["person_unidentified"]["faces"]) >= 10
+
+
+def test_target_people_safety_cap_never_forces_distinct_people_merge():
+    faces = []
+    for p in range(5):
+        base = make_unit_vec(500 + p, dim=128)
+        for j in range(3):
+            faces.append(
+                {
+                    "id": f"p{p}_{j}",
+                    "embedding": make_perturbed_vec(base, 0.01, seed=p * 10 + j),
+                }
+            )
+
+    _, groups = FaceClusterer.cluster_faces(
+        faces,
+        eps=0.42,
+        target_people=2,
+        group_unidentified=True,
+    )
+    assert len(groups) == 5
+
+
+def test_rerank_clustering_and_autotune_separate_people():
+    dim = 64
+    faces = []
+    for p in range(6):
+        base = make_unit_vec(700 + p, dim=dim)
+        for j in range(5):
+            faces.append(
+                {
+                    "id": f"p{p}_{j}",
+                    "embedding": make_perturbed_vec(base, 0.03, seed=p * 20 + j),
+                }
+            )
+
+    tuned = FaceClusterer.auto_tune_epsilon(
+        faces,
+        verbose=False,
+        method="rerank",
+        recognition_model="ensemble_r100_r50",
+        target_people=6,
+    )
+    updated, groups = FaceClusterer.cluster_faces(
+        faces,
+        eps=tuned,
+        method="rerank",
+        recognition_model="ensemble_r100_r50",
+        target_people=6,
+        group_unidentified=True,
+    )
+    assert len(updated) == 30
+    main_groups = [cid for cid in groups if cid != "person_unidentified"]
+    assert len(main_groups) == 6
+
+
+def test_assign_unidentified_multiview_matches_angled_face_and_rejects_noise():
+    rng = np.random.default_rng(123)
+    dim = 128
+    pa = np.array(make_unit_vec(810, dim=dim), dtype=np.float64)
+    pb = np.array(make_unit_vec(820, dim=dim), dtype=np.float64)
+    ortho = rng.normal(size=dim)
+    ortho -= np.dot(ortho, pa) * pa
+    ortho /= np.linalg.norm(ortho)
+
+    # Angled singleton of person A: ~0.62 similarity to pa
+    angled_a = 0.62 * pa + np.sqrt(1.0 - 0.62**2) * ortho
+    angled_a /= np.linalg.norm(angled_a)
+
+    faces_meta = [
+        {"id": "a1", "embedding": make_perturbed_vec(pa.tolist(), 0.01, 1)},
+        {"id": "a2", "embedding": make_perturbed_vec(pa.tolist(), 0.01, 2)},
+        {"id": "a3", "embedding": make_perturbed_vec(pa.tolist(), 0.01, 3)},
+        {"id": "b1", "embedding": make_perturbed_vec(pb.tolist(), 0.01, 4)},
+        {"id": "b2", "embedding": make_perturbed_vec(pb.tolist(), 0.01, 5)},
+        {"id": "b3", "embedding": make_perturbed_vec(pb.tolist(), 0.01, 6)},
+        {"id": "u_a", "embedding": angled_a.tolist()},
+        {"id": "u_noise", "embedding": make_unit_vec(999, dim=dim)},
+    ]
+    groups = {
+        "person_group_0": {
+            "cluster_id": "person_group_0",
+            "person_name": "Alice",
+            "faces": [{"id": "a1"}, {"id": "a2"}, {"id": "a3"}],
+        },
+        "person_group_1": {
+            "cluster_id": "person_group_1",
+            "person_name": "Bob",
+            "faces": [{"id": "b1"}, {"id": "b2"}, {"id": "b3"}],
+        },
+        "person_unidentified": {
+            "cluster_id": "person_unidentified",
+            "person_name": "Chưa xác định (ảnh lẻ)",
+            "faces": [{"id": "u_a"}, {"id": "u_noise"}],
+        },
+    }
+
+    res = FaceClusterer.assign_unidentified_multiview(
+        faces_meta,
+        groups,
+        recognition_model="ensemble_r100_r50",
+    )
+    assert res["mode"] == "named"
+    assert "u_a" in res["assignments"]
+    assert res["assignments"]["u_a"]["cluster_id"] == "person_group_0"
+    assert "u_noise" not in res["assignments"]

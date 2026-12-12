@@ -4,7 +4,9 @@ import { fetchClusters, renderPeopleGrid } from './grid.js';
 import { closeLightbox, closeModal } from './modal.js';
 
 export function startNamingWizard() {
-    const groups = Object.values(state.clusteredGroups);
+    const groups = Object.values(state.clusteredGroups).filter(
+        (g) => g.cluster_id !== 'person_unidentified'
+    );
     if (groups.length === 0) {
         showToast('Không có nhóm người nào để đặt tên.', 'error');
         return;
