@@ -419,7 +419,13 @@ class FaceLearningStore:
         return centroids, meta
 
     def suggest_pairs(
-        self, scan_results, clustered_groups, limit=8, session_scope: str = ""
+        self,
+        scan_results,
+        clustered_groups,
+        limit=8,
+        session_scope: str = "",
+        sim_min: float = SUGGEST_SIM_MIN,
+        sim_max: float = SUGGEST_SIM_MAX,
     ):
         with self._lock:
             centroids, meta = self.build_cluster_centroids(scan_results, clustered_groups)
@@ -447,7 +453,7 @@ class FaceLearningStore:
                     if centroids[ca].shape != centroids[cb].shape:
                         continue
                     sim = float(np.dot(centroids[ca], centroids[cb]))
-                    if sim < SUGGEST_SIM_MIN or sim > SUGGEST_SIM_MAX:
+                    if sim < sim_min or sim > sim_max:
                         continue
 
                     # Priority: borderline similarity + smaller groups (likely duplicate splits)

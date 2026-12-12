@@ -1,5 +1,5 @@
 from collections import Counter
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 import logging
 import os
 from pathlib import Path
@@ -13,7 +13,12 @@ from fastapi import HTTPException
 
 from core.clusterer import DEFAULT_EPS, FaceClusterer
 from core.face_learning import FaceLearningStore
-from core.face_processor import FaceProcessor, _init_worker, _process_single_image
+from core.face_processor import (
+    FaceProcessor,
+    _init_worker,
+    _process_single_image,
+    get_ort_provider_info,
+)
 from core.history import HistoryStore
 from schemas import CLUSTER_ID_PATTERN
 
@@ -62,6 +67,8 @@ class AppState:
         self.current_cluster_eps: float = DEFAULT_EPS
         self.current_source_dir: Optional[Path] = None
         self.current_recognition_model: str = "arcface_r50"
+        self.current_clustering_method: str = "agglomerative"
+        self.current_min_sharpness: float = 120.0
 
         self.scan_pause_event = threading.Event()
         self.scan_pause_event.set()
@@ -126,6 +133,8 @@ class AppState:
         workers: int,
         detection_model: str,
         recognition_model: str,
+        clustering_method: str = "agglomerative",
+        min_sharpness: float = 120.0,
     ) -> bool:
         """Atomically transition idle/done/error -> scanning and launch background scan thread."""
         with self.lock:
@@ -149,6 +158,8 @@ class AppState:
             self.custom_assignments = {}
             self.current_source_dir = source_path.resolve()
             self.current_recognition_model = recognition_model
+            self.current_clustering_method = clustering_method
+            self.current_min_sharpness = float(min_sharpness)
 
             try:
                 self.clear_face_cache_dir()
@@ -158,7 +169,14 @@ class AppState:
 
             thread = threading.Thread(
                 target=self.run_background_scan,
-                args=(source_path, workers, detection_model, recognition_model),
+                args=(
+                    source_path,
+                    workers,
+                    detection_model,
+                    recognition_model,
+                    clustering_method,
+                    min_sharpness,
+                ),
                 daemon=True,
                 name="face-sorter-scan",
             )
@@ -170,8 +188,10 @@ class AppState:
         self,
         source_path: Path,
         num_workers: int = 4,
-        detection_model: str = "retinaface",
+        detection_model: str = "scrfd",
         recognition_model: str = "arcface_r50",
+        clustering_method: str = "agglomerative",
+        min_sharpness: float = 120.0,
     ):
         scan_started = time.monotonic()
         try:
@@ -179,6 +199,7 @@ class AppState:
                 models_dir=self.models_dir,
                 detection_model=detection_model,
                 recognition_model=recognition_model,
+                min_sharpness=min_sharpness,
             )
             with self.lock:
                 self.processor = local_processor
@@ -211,6 +232,12 @@ class AppState:
 
             local_processor.ensure_models()
 
+            provider_info = get_ort_provider_info()
+            use_gpu_pipeline = bool(
+                provider_info["is_gpu"]
+                and (detection_model != "yunet" or recognition_model != "sface")
+            )
+
             max_workers = min(max(1, num_workers), os.cpu_count() or 4)
             cache_dir_str = str(self.cache_dir)
             models_dir_str = str(self.models_dir)
@@ -218,52 +245,35 @@ class AppState:
             faces_accumulator: List[dict] = []
             processed_count = 0
 
-            with self.lock:
-                self.scan_state["current_file"] = f"Khởi tạo {max_workers} luồng xử lý song song..."
-
-            if max_workers == 1:
+            if use_gpu_pipeline:
+                io_workers = min(max(2, num_workers), 8)
+                max_in_flight = min(io_workers * 2, 12)
+                with self.lock:
+                    self.scan_state["current_file"] = (
+                        f"Đang nạp mô hình lên {provider_info['device_label']}..."
+                    )
                 local_processor.load_models()
-                for idx, img_file in enumerate(image_files):
-                    if self.scan_stop_event.is_set():
-                        break
-                    if not self.scan_pause_event.is_set():
-                        self.scan_pause_event.wait()
-                        if self.scan_stop_event.is_set():
-                            break
+                with self.lock:
+                    self.scan_state["current_file"] = (
+                        f"Đang quét trên {provider_info['device_label']} ({io_workers} luồng đọc ảnh)..."
+                    )
 
-                    with self.lock:
-                        self.scan_state["current_file"] = img_file.name
-                        self.scan_state["processed_files"] = idx + 1
-                    try:
-                        faces = local_processor.scan_image(img_file, self.cache_dir)
-                        if faces:
-                            faces_accumulator.extend(faces)
-                            with self.lock:
-                                self.scan_state["faces_found"] = int(self.scan_state["faces_found"]) + len(faces)
-                    except Exception as e:
-                        logger.warning("Lỗi khi xử lý ảnh %s: %s", img_file.name, e)
-            else:
-                executor = ProcessPoolExecutor(
-                    max_workers=max_workers,
-                    initializer=_init_worker,
-                    initargs=(models_dir_str, detection_model, recognition_model),
-                )
+                executor = ThreadPoolExecutor(max_workers=io_workers)
                 try:
                     pending_futures = {}
                     img_idx = 0
                     total_imgs = len(image_files)
 
-                    def submit_next():
+                    def submit_next_decode():
                         nonlocal img_idx
                         if img_idx < total_imgs:
                             img_file = image_files[img_idx]
-                            args = (str(img_file), cache_dir_str)
-                            future = executor.submit(_process_single_image, args)
-                            pending_futures[future] = img_file.name
+                            future = executor.submit(FaceProcessor.decode_image, img_file)
+                            pending_futures[future] = img_file
                             img_idx += 1
 
-                    for _ in range(min(total_imgs, max_workers * 2)):
-                        submit_next()
+                    for _ in range(min(total_imgs, max_in_flight)):
+                        submit_next_decode()
 
                     while pending_futures:
                         if self.scan_stop_event.is_set():
@@ -275,12 +285,12 @@ class AppState:
                                 break
 
                         while (
-                            len(pending_futures) < max_workers * 2
+                            len(pending_futures) < max_in_flight
                             and img_idx < total_imgs
                             and not self.scan_stop_event.is_set()
                             and self.scan_pause_event.is_set()
                         ):
-                            submit_next()
+                            submit_next_decode()
 
                         done, _ = wait(
                             list(pending_futures.keys()),
@@ -289,26 +299,129 @@ class AppState:
                         )
 
                         for future in done:
-                            if future in pending_futures:
-                                processed_count += 1
-                                filename = pending_futures.pop(future)
-                                with self.lock:
-                                    self.scan_state["current_file"] = filename
-                                    self.scan_state["processed_files"] = processed_count
+                            if self.scan_stop_event.is_set():
+                                break
+                            img_file = pending_futures.pop(future, None)
+                            if img_file is None:
+                                continue
 
-                                try:
-                                    faces = future.result()
+                            processed_count += 1
+                            with self.lock:
+                                self.scan_state["current_file"] = img_file.name
+                                self.scan_state["processed_files"] = processed_count
+
+                            img = None
+                            try:
+                                img = future.result()
+                                if img is not None:
+                                    faces = local_processor.scan_decoded_image(
+                                        img_file, img, self.cache_dir
+                                    )
                                     if faces:
                                         faces_accumulator.extend(faces)
                                         with self.lock:
                                             self.scan_state["faces_found"] = (
                                                 int(self.scan_state["faces_found"]) + len(faces)
                                             )
-                                except Exception as e:
-                                    logger.warning("Lỗi khi xử lý ảnh %s: %s", filename, e)
+                            except Exception as e:
+                                logger.warning("Lỗi khi xử lý ảnh GPU %s: %s", img_file.name, e)
+                            finally:
+                                del img
                 finally:
                     stopped = self.scan_stop_event.is_set()
                     executor.shutdown(wait=not stopped, cancel_futures=stopped)
+            else:
+                with self.lock:
+                    self.scan_state["current_file"] = f"Khởi tạo {max_workers} luồng xử lý song song..."
+
+                if max_workers == 1:
+                    local_processor.load_models()
+                    for idx, img_file in enumerate(image_files):
+                        if self.scan_stop_event.is_set():
+                            break
+                        if not self.scan_pause_event.is_set():
+                            self.scan_pause_event.wait()
+                            if self.scan_stop_event.is_set():
+                                break
+
+                        with self.lock:
+                            self.scan_state["current_file"] = img_file.name
+                            self.scan_state["processed_files"] = idx + 1
+                        try:
+                            faces = local_processor.scan_image(img_file, self.cache_dir)
+                            if faces:
+                                faces_accumulator.extend(faces)
+                                with self.lock:
+                                    self.scan_state["faces_found"] = int(self.scan_state["faces_found"]) + len(faces)
+                        except Exception as e:
+                            logger.warning("Lỗi khi xử lý ảnh %s: %s", img_file.name, e)
+                else:
+                    executor = ProcessPoolExecutor(
+                        max_workers=max_workers,
+                        initializer=_init_worker,
+                        initargs=(models_dir_str, detection_model, recognition_model, min_sharpness),
+                    )
+                    try:
+                        pending_futures = {}
+                        img_idx = 0
+                        total_imgs = len(image_files)
+
+                        def submit_next():
+                            nonlocal img_idx
+                            if img_idx < total_imgs:
+                                img_file = image_files[img_idx]
+                                args = (str(img_file), cache_dir_str)
+                                future = executor.submit(_process_single_image, args)
+                                pending_futures[future] = img_file.name
+                                img_idx += 1
+
+                        for _ in range(min(total_imgs, max_workers * 2)):
+                            submit_next()
+
+                        while pending_futures:
+                            if self.scan_stop_event.is_set():
+                                break
+
+                            if not self.scan_pause_event.is_set():
+                                self.scan_pause_event.wait()
+                                if self.scan_stop_event.is_set():
+                                    break
+
+                            while (
+                                len(pending_futures) < max_workers * 2
+                                and img_idx < total_imgs
+                                and not self.scan_stop_event.is_set()
+                                and self.scan_pause_event.is_set()
+                            ):
+                                submit_next()
+
+                            done, _ = wait(
+                                list(pending_futures.keys()),
+                                return_when=FIRST_COMPLETED,
+                                timeout=0.5,
+                            )
+
+                            for future in done:
+                                if future in pending_futures:
+                                    processed_count += 1
+                                    filename = pending_futures.pop(future)
+                                    with self.lock:
+                                        self.scan_state["current_file"] = filename
+                                        self.scan_state["processed_files"] = processed_count
+
+                                    try:
+                                        faces = future.result()
+                                        if faces:
+                                            faces_accumulator.extend(faces)
+                                            with self.lock:
+                                                self.scan_state["faces_found"] = (
+                                                    int(self.scan_state["faces_found"]) + len(faces)
+                                                )
+                                    except Exception as e:
+                                        logger.warning("Lỗi khi xử lý ảnh %s: %s", filename, e)
+                    finally:
+                        stopped = self.scan_stop_event.is_set()
+                        executor.shutdown(wait=not stopped, cancel_futures=stopped)
 
             # Abort cleanly when stopped — do not mark done, cluster partial data, or log scan history
             if self.scan_stop_event.is_set():
@@ -331,13 +444,16 @@ class AppState:
                 optimal_eps = FaceClusterer.auto_tune_epsilon(
                     faces_accumulator,
                     eps_offset=self.learning_store.get_eps_offset(),
+                    method=clustering_method,
+                    recognition_model=recognition_model,
                 )
             else:
-                optimal_eps = DEFAULT_EPS
+                optimal_eps = FaceClusterer.get_model_profile(recognition_model)["default_eps"]
 
             with self.lock:
                 self.current_cluster_eps = optimal_eps
-                self.run_clustering(eps=optimal_eps)
+                self.current_clustering_method = clustering_method
+                self.run_clustering(eps=optimal_eps, method=clustering_method)
                 self.scan_state["optimal_eps"] = round(optimal_eps, 3)
                 self.scan_state["optimal_sensitivity"] = round(1.0 - optimal_eps, 2)
                 self.scan_state["status"] = "done"
@@ -355,6 +471,8 @@ class AppState:
                     "det_model": detection_model,
                     "recognition_model": recognition_model,
                     "rec_model": recognition_model,
+                    "clustering_method": clustering_method,
+                    "min_sharpness": min_sharpness,
                     "duration_seconds": duration_seconds,
                 },
             )
@@ -422,7 +540,7 @@ class AppState:
         except ValueError:
             return f"Nhóm {cluster_id}"
 
-    def run_clustering(self, eps: Optional[float] = None):
+    def run_clustering(self, eps: Optional[float] = None, method: Optional[str] = None):
         """Run clustering and merge manual overrides & majority-voted person names."""
         with self.lock:
             if eps is None:
@@ -430,11 +548,21 @@ class AppState:
             else:
                 self.current_cluster_eps = eps
 
+            if method is None:
+                method = self.current_clustering_method
+            else:
+                self.current_clustering_method = method
+
             if not self.scan_results:
                 self.clustered_groups = {}
                 return
 
-            updated_faces, _ = FaceClusterer.cluster_faces(self.scan_results, eps=eps)
+            updated_faces, _ = FaceClusterer.cluster_faces(
+                self.scan_results,
+                eps=eps,
+                method=method,
+                recognition_model=self.current_recognition_model,
+            )
             face_map = {face["id"]: face for face in updated_faces}
 
             for face_id, target_cluster in self.custom_assignments.items():

@@ -1,10 +1,10 @@
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 from core.clusterer import FaceClusterer
 from routers import get_state
-from schemas import BatchMoveRequest, MergeClustersRequest, MoveRequest, RenameRequest
+from schemas import AutoTuneRequest, BatchMoveRequest, MergeClustersRequest, MoveRequest, RenameRequest
 from state import AppState
 
 router = APIRouter()
@@ -16,37 +16,51 @@ def get_clusters(
         None,
         ge=0.05,
         le=1.0,
-        description="DBSCAN epsilon; omit to use last auto-tuned value",
+        description="Distance threshold; omit to use last auto-tuned value",
+    ),
+    method: Optional[Literal["agglomerative", "chinese_whispers", "dbscan"]] = Query(
+        None,
+        description="Clustering algorithm; omit to use active method",
     ),
     state: AppState = Depends(get_state),
 ):
     with state.lock:
-        state.run_clustering(eps=eps)
+        state.run_clustering(eps=eps, method=method)
         return list(state.clustered_groups.values())
 
 
 @router.post("/api/auto-tune")
-def auto_tune_clustering(state: AppState = Depends(get_state)):
+def auto_tune_clustering(
+    method: Optional[Literal["agglomerative", "chinese_whispers", "dbscan"]] = Query(None),
+    body: Optional[AutoTuneRequest] = Body(default=None),
+    state: AppState = Depends(get_state),
+):
     with state.lock:
         if not state.scan_results:
             raise HTTPException(status_code=400, detail="Chưa có dữ liệu ảnh quét để tối ưu hóa.")
         results_snapshot = list(state.scan_results)
+        resolved_method = method or (body.method if body else None) or state.current_clustering_method
+        rec_model = state.current_recognition_model
 
     optimal_eps = FaceClusterer.auto_tune_epsilon(
         results_snapshot,
         eps_offset=state.learning_store.get_eps_offset(),
+        method=resolved_method,
+        recognition_model=rec_model,
     )
     optimal_eps_rounded = round(optimal_eps, 3)
     optimal_sensitivity = float(round(1.0 - optimal_eps, 2))
 
     with state.lock:
         state.current_cluster_eps = optimal_eps
-        state.run_clustering(eps=optimal_eps)
+        state.current_clustering_method = resolved_method
+        state.run_clustering(eps=optimal_eps, method=resolved_method)
 
     return {
         "status": "success",
         "optimal_eps": optimal_eps_rounded,
         "optimal_sensitivity": optimal_sensitivity,
+        "method": resolved_method,
         "message": f"Đã tìm thấy độ nhạy tối ưu: {optimal_sensitivity} (eps: {optimal_eps_rounded})",
     }
 

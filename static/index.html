@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/styles.css?v=2.0">
+    <link rel="stylesheet" href="/static/styles.css?v=2.1">
 </head>
 <body>
     <div class="app-container">
@@ -56,15 +56,16 @@
                 <div class="input-group" style="margin-bottom: 12px;">
                     <label for="det-model-select">Mô hình phát hiện (Detection)</label>
                     <select id="det-model-select" class="select-glass">
-                        <option value="retinaface">RetinaFace (Chính xác cao)</option>
+                        <option value="scrfd" selected>SCRFD 10G (Khuyên dùng - Ảnh tập thể)</option>
+                        <option value="retinaface">RetinaFace (Cân bằng)</option>
                         <option value="yunet">YuNet (Siêu nhanh &amp; Nhẹ)</option>
                     </select>
                 </div>
                 <div class="input-group">
                     <label for="rec-model-select">Mô hình nhận diện (Recognition)</label>
                     <select id="rec-model-select" class="select-glass">
-                        <option value="arcface_r50">ArcFace ResNet50 (Mặc định)</option>
-                        <option value="arcface_r100">ArcFace ResNet100 (Cực nét)</option>
+                        <option value="arcface_r50" selected>ArcFace ResNet50 (Cân bằng - Khuyên dùng)</option>
+                        <option value="glintr100">Glint360K ResNet100 FP32 (Cực nét)</option>
                         <option value="sface">SFace (Siêu nhanh &amp; Nhẹ)</option>
                     </select>
                 </div>
@@ -79,6 +80,14 @@
                     </div>
                     <input type="range" id="workers-slider" min="1" max="8" step="1" value="4">
                     <p class="slider-hint">Tăng để quét nhanh hơn (tận dụng nhiều lõi CPU). Giảm nếu máy ít RAM.</p>
+                </div>
+                <div class="slider-group" style="margin-bottom: 14px;">
+                    <div class="slider-labels">
+                        <label for="sharpness-slider">Lọc độ nét tối thiểu</label>
+                        <span id="sharpness-value" class="slider-badge-emerald">120</span>
+                    </div>
+                    <input type="range" id="sharpness-slider" min="0" max="400" step="10" value="120" aria-label="Ngưỡng lọc độ nét tối thiểu">
+                    <p class="slider-hint">Thấp (80–120) giữ được mặt nhỏ/xóa phông trong ảnh tập thể. Cao (250+) lọc gắt ảnh mờ.</p>
                 </div>
                 <button id="btn-scan" class="btn btn-primary">
                     <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
@@ -109,6 +118,14 @@
 
             <div class="sidebar-section disabled-before-scan" id="config-clustering">
                 <h2><svg class="heading-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line></svg>Độ nhạy phân loại</h2>
+                <div class="input-group" style="margin-bottom: 10px;">
+                    <label for="cluster-method-select">Thuật toán phân cụm</label>
+                    <select id="cluster-method-select" class="select-glass">
+                        <option value="agglomerative" selected>Agglomerative Average (Ít gộp nhầm)</option>
+                        <option value="chinese_whispers">Chinese Whispers (Đồ thị - Nhanh)</option>
+                        <option value="dbscan">DBSCAN (Cổ điển)</option>
+                    </select>
+                </div>
                 <div class="slider-group">
                     <div class="slider-labels">
                         <label for="sensitivity-slider">Chính xác hơn</label>
@@ -619,6 +636,6 @@
         </ul>
     </div>
 
-    <script type="module" src="/static/js/main.js?v=2.0"></script>
+    <script type="module" src="/static/js/main.js?v=2.1"></script>
 </body>
 </html>

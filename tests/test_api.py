@@ -189,3 +189,55 @@ def test_reset_clears_state_and_index_fallback_works(tmp_path):
     assert r_reset.status_code == 200
     assert client.get("/api/scan-status").json()["status"] == "idle"
     assert client.get("/api/cluster").json() == []
+
+
+def test_cluster_and_autotune_support_new_methods_and_validation(isolated_app):
+    client, app_state, tmp_path = isolated_app
+    _seed_scan_state(app_state, tmp_path)
+
+    for method in ("agglomerative", "chinese_whispers", "dbscan"):
+        r_cl = client.get("/api/cluster", params={"eps": 0.40, "method": method})
+        assert r_cl.status_code == 200
+        assert len(r_cl.json()) == 2
+
+        r_at = client.post("/api/auto-tune", params={"method": method})
+        assert r_at.status_code == 200
+        assert r_at.json()["method"] == method
+
+    # Invalid clustering method or sharpness rejected by Pydantic
+    src = tmp_path / "imgs"
+    src.mkdir(exist_ok=True)
+    assert (
+        client.post(
+            "/api/scan",
+            json={
+                "source_dir": str(src),
+                "detection_model": "scrfd",
+                "recognition_model": "glintr100",
+                "clustering_method": "bad_algo",
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/scan",
+            json={
+                "source_dir": str(src),
+                "min_sharpness": -5.0,
+            },
+        ).status_code
+        == 422
+    )
+
+
+def test_system_info_reports_ort_provider_fields(isolated_app):
+    client, _, _ = isolated_app
+    resp = client.get("/api/system-info")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert isinstance(data["cpu_count"], int) and data["cpu_count"] >= 1
+    assert isinstance(data["provider"], str) and data["provider"]
+    assert isinstance(data["device_label"], str) and data["device_label"]
+    assert isinstance(data["is_gpu"], bool)
+    assert isinstance(data["available_providers"], list)

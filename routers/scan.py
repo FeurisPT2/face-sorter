@@ -9,6 +9,7 @@ import urllib.request
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 
+from core.face_processor import get_ort_provider_info
 from routers import get_state
 from schemas import ScanRequest
 from state import AppState, VALID_IMAGE_EXTENSIONS
@@ -32,6 +33,8 @@ def scan_directory(request: ScanRequest, state: AppState = Depends(get_state)):
         workers=request.workers,
         detection_model=request.detection_model,
         recognition_model=request.recognition_model,
+        clustering_method=request.clustering_method,
+        min_sharpness=request.min_sharpness,
     )
     if not started:
         return {"status": "scanning", "message": "Quá trình quét đang diễn ra, vui lòng chờ."}
@@ -81,7 +84,14 @@ def get_scan_status(state: AppState = Depends(get_state)):
 
 @router.get("/api/system-info")
 def get_system_info():
-    return {"cpu_count": os.cpu_count() or 4}
+    info = get_ort_provider_info()
+    return {
+        "cpu_count": os.cpu_count() or 4,
+        "provider": info["primary"],
+        "device_label": info["device_label"],
+        "is_gpu": info["is_gpu"],
+        "available_providers": info["available_providers"],
+    }
 
 
 @router.post("/api/choose-directory")

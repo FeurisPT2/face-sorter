@@ -12,7 +12,8 @@ export function fetchClusters(sensitivity, triggerWizardAfterFetch = false) {
     elements.appStatusText.textContent = 'Đang xếp nhóm khuôn mặt...';
 
     const eps = (1.0 - sensitivity).toFixed(2);
-    return apiFetch(`/api/cluster?eps=${eps}`)
+    const method = encodeURIComponent(state.clusteringMethod || 'agglomerative');
+    return apiFetch(`/api/cluster?eps=${eps}&method=${method}`)
         .then((groups) => {
             state.clusteredGroups = {};
             groups.forEach((g) => {
@@ -220,7 +221,8 @@ export function triggerAutoTune() {
 
     showToast('Đang phân tích đặc trưng để tìm độ nhạy tốt nhất...', 'info');
 
-    apiFetch('/api/auto-tune', { method: 'POST' })
+    const method = encodeURIComponent(state.clusteringMethod || 'agglomerative');
+    apiFetch(`/api/auto-tune?method=${method}`, { method: 'POST' })
         .then((data) => {
             const optimalSensitivity = data.optimal_sensitivity;
             showToast(

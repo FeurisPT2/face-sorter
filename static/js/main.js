@@ -8,6 +8,7 @@ import {
 } from './utils.js';
 import {
     debouncedCluster,
+    fetchClusters,
     renderPeopleGrid,
     triggerAutoTune,
     updateSensitivityVisualizer,
@@ -363,6 +364,21 @@ function initEvents() {
         elements.workersValue.textContent = val;
     });
 
+    elements.sharpnessSlider?.addEventListener('input', (e) => {
+        const val = parseInt(e.target.value, 10);
+        state.minSharpness = val;
+        if (elements.sharpnessValue) {
+            elements.sharpnessValue.textContent = val;
+        }
+    });
+
+    elements.clusterMethodSelect?.addEventListener('change', (e) => {
+        state.clusteringMethod = e.target.value;
+        if (state.clusteredGroups && Object.keys(state.clusteredGroups).length > 0) {
+            fetchClusters(state.sensitivity);
+        }
+    });
+
     elements.btnAutoTune?.addEventListener('click', triggerAutoTune);
 
     if (elements.filterAll && elements.filterWarnings) {
@@ -395,7 +411,12 @@ function initEvents() {
 
                 const hint = elements.workersSlider.nextElementSibling;
                 if (hint && hint.classList.contains('slider-hint')) {
-                    hint.textContent = `Tự động tối ưu hoá cho cấu hình máy của bạn: hỗ trợ từ 1 đến ${cpuCount} luồng song song.`;
+                    const deviceLabel = info.device_label || 'CPU';
+                    if (info.is_gpu) {
+                        hint.textContent = `Thiết bị AI: ${deviceLabel} — dùng 1 đến ${cpuCount} luồng đọc ảnh song song để nuôi GPU.`;
+                    } else {
+                        hint.textContent = `Thiết bị AI: ${deviceLabel} — hỗ trợ từ 1 đến ${cpuCount} luồng xử lý song song.`;
+                    }
                 }
 
                 const defaultVal = Math.min(Math.max(4, Math.floor(cpuCount / 2)), cpuCount);

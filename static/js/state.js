@@ -6,6 +6,8 @@ export const state = {
     exportDir: "",
     sensitivity: 0.58,
     workers: 4,
+    clusteringMethod: "agglomerative",
+    minSharpness: 120,
     isScanning: false,
     scanPaused: false,
     pausedAt: null,
@@ -155,6 +157,9 @@ export const elements = {
 
     detModelSelect: document.getElementById('det-model-select'),
     recModelSelect: document.getElementById('rec-model-select'),
+    sharpnessSlider: document.getElementById('sharpness-slider'),
+    sharpnessValue: document.getElementById('sharpness-value'),
+    clusterMethodSelect: document.getElementById('cluster-method-select'),
     historyPanel: document.getElementById('history-panel'),
     historyTimelineList: document.getElementById('history-timeline-list'),
     btnClearHistory: document.getElementById('btn-clear-history'),

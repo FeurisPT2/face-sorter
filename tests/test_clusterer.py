@@ -96,3 +96,89 @@ def test_auto_tune_epsilon_within_bounds():
     eps = FaceClusterer.auto_tune_epsilon(faces, verbose=False)
     assert MIN_EPS <= eps <= MAX_EPS
     assert FaceClusterer.auto_tune_epsilon([], verbose=False) == DEFAULT_EPS
+
+
+def test_agglomerative_prevents_chaining_vs_dbscan():
+    # Two distinct clusters at cosine distance ~0.60 with a synthetic bridge vector
+    # equidistant (~0.32 cosine distance) to both clusters.
+    # DBSCAN with eps=0.35 chains A -> bridge -> B into 1 cluster;
+    # Agglomerative average linkage keeps A and B separated!
+    dim = 16
+    u = np.zeros(dim, dtype=np.float64)
+    u[0] = 1.0
+    v = np.zeros(dim, dtype=np.float64)
+    v[0] = 0.40
+    v[1] = np.sqrt(1.0 - 0.40 ** 2)
+
+    bridge = (u + v) / np.linalg.norm(u + v)  # cos sim to both u and v is ~0.837 -> dist ~0.163
+
+    faces = [
+        {"id": "a1", "embedding": u.tolist()},
+        {"id": "a2", "embedding": u.tolist()},
+        {"id": "a3", "embedding": u.tolist()},
+        {"id": "bridge", "embedding": bridge.tolist()},
+        {"id": "b1", "embedding": v.tolist()},
+        {"id": "b2", "embedding": v.tolist()},
+        {"id": "b3", "embedding": v.tolist()},
+    ]
+
+    db_upd, _ = FaceClusterer.cluster_faces(faces, eps=0.30, min_samples=2, method="dbscan")
+    db_map = {f["id"]: f["cluster_id"] for f in db_upd}
+    assert db_map["a1"] == db_map["b1"]  # DBSCAN chained via bridge
+
+    agg_upd, _ = FaceClusterer.cluster_faces(faces, eps=0.30, min_samples=2, method="agglomerative")
+    agg_map = {f["id"]: f["cluster_id"] for f in agg_upd}
+    assert agg_map["a1"] != agg_map["b1"]  # Agglomerative average keeps them apart
+
+
+def test_chinese_whispers_and_model_profiles():
+    person_a = make_unit_vec(101, dim=128)
+    person_b = make_unit_vec(202, dim=128)
+    faces = [
+        {"id": "a1", "embedding": make_perturbed_vec(person_a, 0.01, 1)},
+        {"id": "a2", "embedding": make_perturbed_vec(person_a, 0.01, 2)},
+        {"id": "b1", "embedding": make_perturbed_vec(person_b, 0.01, 3)},
+        {"id": "b2", "embedding": make_perturbed_vec(person_b, 0.01, 4)},
+    ]
+
+    cw_upd, _ = FaceClusterer.cluster_faces(
+        faces, eps=0.45, min_samples=2, method="chinese_whispers", recognition_model="sface"
+    )
+    cw_map = {f["id"]: f["cluster_id"] for f in cw_upd}
+    assert cw_map["a1"] == cw_map["a2"]
+    assert cw_map["b1"] == cw_map["b2"]
+    assert cw_map["a1"] != cw_map["b1"]
+
+    sface_prof = FaceClusterer.get_model_profile("sface")
+    r50_prof = FaceClusterer.get_model_profile("arcface_r50")
+    assert sface_prof["default_eps"] > r50_prof["default_eps"]
+    assert sface_prof["suspicious_floor"] < r50_prof["suspicious_floor"]
+
+
+def test_sparse_chinese_whispers_and_large_n_guards(monkeypatch):
+    # Exercise the sparse chunked graph path directly on 30 faces across 3 people
+    pa = make_unit_vec(11, dim=64)
+    pb = make_unit_vec(22, dim=64)
+    pc = make_unit_vec(33, dim=64)
+    embs = (
+        [make_perturbed_vec(pa, 0.01, i) for i in range(10)]
+        + [make_perturbed_vec(pb, 0.01, 100 + i) for i in range(10)]
+        + [make_perturbed_vec(pc, 0.01, 200 + i) for i in range(10)]
+    )
+    X = np.array(embs, dtype=np.float32)
+
+    labels_dense = FaceClusterer._fit_chinese_whispers(X, eps=0.40, min_samples=2, sparse_threshold=100)
+    labels_sparse = FaceClusterer._fit_chinese_whispers(X, eps=0.40, min_samples=2, sparse_threshold=10)
+    assert np.array_equal(labels_dense, labels_sparse)
+    assert len(set(labels_sparse)) == 3
+
+    # Verify agglomerative automatically switches to sparse Chinese Whispers above limit
+    monkeypatch.setattr("core.clusterer.LARGE_N_AGGLOMERATIVE_LIMIT", 20)
+    labels_agg_fallback = FaceClusterer._fit_clusters(X, eps=0.40, min_samples=2, method="agglomerative")
+    assert np.array_equal(labels_agg_fallback, labels_dense)
+
+    # Verify auto_tune_epsilon works cleanly when subsampling limit is active
+    monkeypatch.setattr("core.clusterer.AUTO_TUNE_MAX_SAMPLE", 18)
+    faces = [{"id": f"f{i}", "embedding": v} for i, v in enumerate(embs)]
+    eps = FaceClusterer.auto_tune_epsilon(faces, verbose=False)
+    assert MIN_EPS <= eps <= MAX_EPS

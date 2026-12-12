@@ -15,9 +15,16 @@ def _learn_feedback_response(state: AppState, merged: bool, stale: bool = False,
         scan_results = list(state.scan_results)
         clustered_groups = dict(state.clustered_groups)
         current_eps = state.current_cluster_eps
+        rec_model = state.current_recognition_model
+    profile = FaceClusterer.get_model_profile(rec_model)
     scope = state.current_session_scope()
     suggestions = state.learning_store.suggest_pairs(
-        scan_results, clustered_groups, limit=12, session_scope=scope
+        scan_results,
+        clustered_groups,
+        limit=12,
+        session_scope=scope,
+        sim_min=profile["suggest_min"],
+        sim_max=profile["suggest_max"],
     )
     return {
         "status": "stale" if stale else "success",
@@ -43,10 +50,17 @@ def learn_suggestions(
             return {"suggestions": [], "stats": state.learning_store.get_stats()}
         scan_results = list(state.scan_results)
         clustered_groups = dict(state.clustered_groups)
+        rec_model = state.current_recognition_model
 
+    profile = FaceClusterer.get_model_profile(rec_model)
     scope = state.current_session_scope()
     suggestions = state.learning_store.suggest_pairs(
-        scan_results, clustered_groups, limit=limit, session_scope=scope
+        scan_results,
+        clustered_groups,
+        limit=limit,
+        session_scope=scope,
+        sim_min=profile["suggest_min"],
+        sim_max=profile["suggest_max"],
     )
     return {
         "suggestions": suggestions,
@@ -131,16 +145,20 @@ def learn_feedback(request: LearnFeedbackRequest, state: AppState = Depends(get_
 
     with state.lock:
         results_snapshot = list(state.scan_results)
+        method = state.current_clustering_method
+        rec_model = state.current_recognition_model
 
     if len(results_snapshot) >= 2:
         new_eps = FaceClusterer.auto_tune_epsilon(
             results_snapshot,
             eps_offset=state.learning_store.get_eps_offset(),
             verbose=False,
+            method=method,
+            recognition_model=rec_model,
         )
         with state.lock:
             state.current_cluster_eps = new_eps
-            state.run_clustering(eps=new_eps)
+            state.run_clustering(eps=new_eps, method=method)
     else:
         with state.lock:
             state.run_clustering()
@@ -163,16 +181,20 @@ def learn_reset_all(state: AppState = Depends(get_state)):
 
     with state.lock:
         results_snapshot = list(state.scan_results)
+        method = state.current_clustering_method
+        rec_model = state.current_recognition_model
 
     if results_snapshot and len(results_snapshot) >= 2:
         new_eps = FaceClusterer.auto_tune_epsilon(
             results_snapshot,
             eps_offset=0.0,
             verbose=False,
+            method=method,
+            recognition_model=rec_model,
         )
         with state.lock:
             state.current_cluster_eps = new_eps
-            state.run_clustering(eps=new_eps)
+            state.run_clustering(eps=new_eps, method=method)
     elif results_snapshot:
         with state.lock:
             state.run_clustering()

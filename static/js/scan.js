@@ -47,8 +47,14 @@ export function startScanning() {
     elements.appStatusText.textContent = 'Đang quét ảnh...';
 
     const workersCount = elements.workersSlider ? parseInt(elements.workersSlider.value, 10) : 4;
-    const detModel = elements.detModelSelect ? elements.detModelSelect.value : 'retinaface';
+    const detModel = elements.detModelSelect ? elements.detModelSelect.value : 'scrfd';
     const recModel = elements.recModelSelect ? elements.recModelSelect.value : 'arcface_r50';
+    const clusteringMethod = elements.clusterMethodSelect
+        ? elements.clusterMethodSelect.value
+        : state.clusteringMethod;
+    const minSharpness = elements.sharpnessSlider
+        ? parseFloat(elements.sharpnessSlider.value)
+        : state.minSharpness;
 
     apiFetch('/api/scan', {
         method: 'POST',
@@ -58,6 +64,8 @@ export function startScanning() {
             workers: workersCount,
             detection_model: detModel,
             recognition_model: recModel,
+            clustering_method: clusteringMethod,
+            min_sharpness: minSharpness,
         }),
     })
         .then(() => {
@@ -122,6 +130,9 @@ async function pollScanStatus(token) {
             state.isScanning = false;
             state.scanPaused = false;
             resetPauseButtonMarkup();
+
+            elements.statTotalPhotos.textContent = status.total_files || 0;
+            elements.statTotalFaces.textContent = status.faces_found || 0;
 
             showToast(
                 `Hoàn tất! Đã xử lý toàn bộ ảnh và tìm thấy ${status.faces_found} khuôn mặt.`,

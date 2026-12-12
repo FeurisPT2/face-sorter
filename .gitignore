@@ -156,3 +156,5 @@ cache/
 data/
 output/
 sample_photos/
+models/det_10g.onnx
+models/glintr100.onnx

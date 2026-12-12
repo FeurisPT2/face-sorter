@@ -118,12 +118,16 @@ export function renderHistoryDashboard(events, onRescanDir) {
                 tr.querySelector('.btn-view-scan-details').addEventListener('click', (e) => {
                     e.stopPropagation();
                     const detFriendly =
-                        detModel === 'yunet' ? 'YuNet (Siêu nhanh)' : 'RetinaFace (Chính xác)';
+                        detModel === 'scrfd'
+                            ? 'SCRFD 10G (Ảnh tập thể)'
+                            : detModel === 'yunet'
+                              ? 'YuNet (Siêu nhanh)'
+                              : 'RetinaFace (Cân bằng)';
                     const recFriendly =
                         recModel === 'sface'
                             ? 'SFace (Siêu nhanh)'
-                            : recModel === 'arcface_r100'
-                              ? 'ArcFace R100 (Cực nét)'
+                            : recModel === 'glintr100' || recModel === 'arcface_r100'
+                              ? 'Glint360K R100 FP32 (Cực nét)'
                               : 'ArcFace R50 (Cân bằng)';
                     showInfoDialog(
                         `• Thư mục: ${dirPath || 'N/A'}\n` +
