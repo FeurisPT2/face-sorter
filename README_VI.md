@@ -74,6 +74,8 @@ face-sorter/
 ├── state.py                    # AppState thread-safe, điều phối GPU prefetch & CPU pool
 ├── pyproject.toml              # Cấu hình dự án & pytest
 ├── requirements.txt            # Thư viện Python cốt lõi
+├── start_windows.bat           # Windows: 1-click tự cài đặt (auto DirectML GPU) & khởi động
+├── start.sh                    # Linux/macOS: 1 lệnh tự cài đặt & khởi động
 ├── core/
 │   ├── __init__.py
 │   ├── face_processor.py       # Chọn provider GPU/CPU, SCRFD/RetinaFace/YuNet, batch ArcFace/GlintR100
@@ -117,7 +119,22 @@ face-sorter/
 
 ## 🚀 Hướng dẫn cài đặt và khởi chạy nhanh
 
-### 1. Yêu cầu hệ thống
+### ⚡ Chạy chỉ với 1 lần bấm / 1 lệnh (Khuyên dùng)
+1. Đảm bảo máy đã cài **Python 3.12** (khuyên dùng) hoặc Python 3.9+, sau đó clone dự án:
+   ```bash
+   git clone https://github.com/FeurisPT2/face-sorter.git
+   cd face-sorter
+   ```
+2. **Trên Windows:** Nháy đúp chuột vào tệp **`start_windows.bat`** (tự động tạo `.venv`, cài `requirements.txt`, tự nhận GPU AMD/Intel/NVIDIA để cài **`onnxruntime-directml`**, thử cài `rawpy` cho ảnh `.ARW`, khởi động server và tự mở trình duyệt).
+   - *(Mẹo: nếu muốn ép dùng NVIDIA CUDA hãy chạy `set FACE_SORTER_ORT=cuda`, hoặc ép CPU với `set FACE_SORTER_ORT=cpu` trước khi mở script.)*
+3. **Trên Linux / macOS:**
+   ```bash
+   ./start.sh
+   ```
+
+### 🛠️ Cài đặt thủ công
+
+#### 1. Yêu cầu hệ thống
 - Hệ điều hành Windows, Linux hoặc macOS đã cài **Python 3.9+** (khuyên dùng **Python 3.12**).
 - Các file trọng số mô hình (`det_10g.onnx`, `w600k_r50.onnx`, `glintr100.onnx`...) sẽ được tự động tải về thư mục `models/` ở lần chạy đầu tiên nếu máy chưa có.
 

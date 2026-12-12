@@ -74,6 +74,8 @@ face-sorter/
 ├── state.py                    # Thread-safe AppState, GPU prefetch & CPU pool orchestrator
 ├── pyproject.toml              # Project metadata & pytest configuration
 ├── requirements.txt            # Core Python dependencies
+├── start_windows.bat           # Windows 1-click installer & launcher (auto DirectML GPU)
+├── start.sh                    # Linux/macOS 1-command installer & launcher
 ├── core/
 │   ├── __init__.py
 │   ├── face_processor.py       # Provider selection, SCRFD/RetinaFace/YuNet, batched ArcFace/GlintR100
@@ -117,7 +119,22 @@ face-sorter/
 
 ## 🚀 Installation & Quick Start
 
-### 1. Prerequisites
+### ⚡ One-Click Launch (Recommended)
+1. Install **Python 3.12** (recommended) or Python 3.9+ and clone the repo:
+   ```bash
+   git clone https://github.com/FeurisPT2/face-sorter.git
+   cd face-sorter
+   ```
+2. **Windows:** Double-click **`start_windows.bat`** (automatically creates `.venv`, installs dependencies, detects AMD/Intel/NVIDIA GPUs and enables `onnxruntime-directml`, launches the server, and opens your browser).
+   - *(Tip: set `FACE_SORTER_ORT=cuda` for NVIDIA CUDA or `FACE_SORTER_ORT=cpu` to force CPU before running.)*
+3. **Linux / macOS:**
+   ```bash
+   ./start.sh
+   ```
+
+### 🛠️ Manual Installation
+
+#### 1. Prerequisites
 - **Python 3.9+** (Python **3.12** recommended) on Windows, Linux, or macOS.
 - Model weights (`det_10g.onnx`, `w600k_r50.onnx`, `glintr100.onnx`, etc.) are automatically downloaded into `models/` on first use if not already present locally.
 

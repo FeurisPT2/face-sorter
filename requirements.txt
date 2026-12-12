@@ -5,5 +5,8 @@ onnxruntime>=1.17
 numpy>=1.26
 scikit-learn>=1.4
 pydantic>=2.6
-# Optional: Sony .arw RAW support
-# rawpy>=0.19
+
+# GPU & RAW acceleration options (handled automatically by start_windows.bat on Windows):
+#   Windows AMD / Intel / NVIDIA GPU: pip uninstall -y onnxruntime && pip install onnxruntime-directml>=1.17
+#   NVIDIA CUDA GPU:                  pip uninstall -y onnxruntime && pip install onnxruntime-gpu>=1.17
+#   Sony .ARW RAW photos:             pip install rawpy>=0.19
